@@ -28,10 +28,26 @@
 // Ограничение MVP: звонок — голосовой (audio only), video отключён.
 
 import { Platform, PermissionsAndroid } from 'react-native';
-import { RTCPeerConnection, mediaDevices, MediaStream, MediaStreamTrack } from 'react-native-webrtc';
+// react-native-webrtc не имеет реализации для веба: при загрузке модуля на
+// платформах без нативного модуля он бросает ошибку, и этот модуль входит в
+// общий граф приложения — падение на нём ломало весь веб-бандл до монтирования
+// React (белый экран). Поэтому импортируем только типы здесь и грузим runtime
+// нативного модуля лениво внутри вызова, где он нужен (только на нативе).
+import type { RTCPeerConnection, MediaStream, MediaStreamTrack } from 'react-native-webrtc';
 import type { RealtimeChannel } from '@supabase/realtime-js';
 import { supabase } from './supabase';
 import { errorMessage, log } from './log';
+
+type RtcModule = typeof import('react-native-webrtc');
+
+let rtcModulePromise: Promise<RtcModule> | null = null;
+
+async function loadRtcModule(): Promise<RtcModule> {
+  if (!rtcModulePromise) {
+    rtcModulePromise = import('react-native-webrtc');
+  }
+  return rtcModulePromise;
+}
 
 export type CallState = 'idle' | 'outgoing' | 'incoming' | 'connecting' | 'active' | 'ended' | 'failed';
 
@@ -377,11 +393,15 @@ export class EncryptedCall {
   }
 
   private async setupPeer(): Promise<RTCPeerConnection> {
+    if (Platform.OS === 'web') {
+      throw new Error('Звонки в веб-версии пока недоступны: WebRTC runtime для браузера не подключён.');
+    }
     await this.ensureMicrophonePermission();
 
     this.logLine('запрашиваю микрофон');
-    const stream = await mediaDevices.getUserMedia({ audio: true, video: false });
-    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    const rtc = await loadRtcModule();
+    const stream = await rtc.mediaDevices.getUserMedia({ audio: true, video: false });
+    const pc = new rtc.RTCPeerConnection({ iceServers: ICE_SERVERS });
     this.localStream = stream;
     const track = stream.getAudioTracks()[0];
     if (!track) throw new Error('Микрофон не вернул аудиодорожку.');
