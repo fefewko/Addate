@@ -57,6 +57,7 @@
 | **D06** | `profiles` SELECT | Только своя строка; чужие данные — через `profile_cards` | Политика роли `PUBLIC`: `USING (moderation_status='approved' OR id=auth.uid())` + колоночные гранты (`id`, `is_admin`, `moderation_status`, `profile_hidden`, `profile_visible`, `show_*`, `public_key`, `created_at`, `updated_at`) | Любой авторизованный перечисляет **все** approved-профили: `id`, флаг админа, приватные настройки. Нужен для E2EE (`id, public_key`), но выдан шире. **Важно:** `moderation_status` и `is_admin` участвуют в выражениях политик — отзывать их можно только после переписывания политик (D09) | SQL (+APK для `show_*`) |
 | **D07** | View `profile_cards` | Скрывать админа, учитывать блокировки | Отдаёт `is_admin`; **нет** фильтра `blocks`; definer-view | Раскрытие админа, заблокированные продолжают отображаться в карточках. **M1 подтверждён** | SQL (+APK, если убирать `is_admin`) |
 | **D08** | Гранты `anon` | Ничего, кроме нужного | Полный CRUD (+`TRUNCATE`, `REFERENCES`, `TRIGGER`) на `blocks`, `push_tokens`, `report_attachments`, `reports`, `support_messages`, `support_tickets`, `telegram_identities`, `telegram_login_tokens`; `DELETE` на `profiles` | Сегодня RLS закрывает (нет anon-политик, политики на `auth.uid()`), но `telegram_*` вообще без политик — добавление любой политики сразу откроет таблицу анонимам. Заряженное ружьё | SQL |
+| **D09** | Политики, ссылающиеся на `profiles` | `private.is_admin()` | `reports` SELECT/UPDATE (роль `PUBLIC`), `support_messages` SELECT (`LEFT JOIN profiles`), `storage.objects` (avatars, admin) используют `EXISTS (SELECT 1 FROM profiles …)`. **Проверено по выгрузке 2026-11-30:** колоночные гранты `authenticated` на `profiles.id`/`is_admin` были выданы, поэтому `42501` на этапе планирования не воспроизводится — модерация жалоб работала. Политика была **хрупкой**: любое изменение белого списка ломало бы чтение | Хрупкий, но функционально корректен | SQL |
 | **D10** | Auth | OTP обязателен | `phone_autoconfirm=true`, `sms_provider=""`, `disable_signup=false` | Регистрация по любому номеру без подтверждения | Конфиг Auth |
 
 ### P2
@@ -66,7 +67,7 @@
 | **D11** | Legacy-сообщения | 97 из 259 `content` не envelope (plaintext), 7 — `null` (удалены) | В БД лежит открытый текст переписки — заявленный E2EE покрывает не всё | Данные |
 | **D12** | Realtime publication | `profiles` публикуется целиком, включая `moderation_note`, `latitude`, `longitude`, `is_admin`, `birth_date` | Если RLS-проверка Realtime проходит по политике `PUBLIC` (approved), подписчик может получить **все колонки** чужой строки. Требует runtime-проверки двумя аккаунтами | SQL + проверка |
 | **D13** | EXECUTE на триггерные функции | `anon` и `PUBLIC` имеют `EXECUTE` на `handle_new_user`, `notify_new_message`, `prevent_*`, `protect_profile_service_fields`, `set_support_flag`, `stamp_terms_accepted`, `touch_*` | PostgREST не публикует функции с `RETURNS trigger`, поэтому не эксплуатируется, но гранты лишние | SQL |
-| **D14** | `support_tickets` UPDATE | Владелец тикета имеет `UPDATE` на все колонки (`status`, `admin_id`, `response`) | Пользователь может подделать ответ админа/закрыть тикет | SQL |
+| **D14** | `support_tickets` UPDATE | Владелец тикета имеет `UPDATE` на все колонки (`status`, `admin_id`, `response`) | UPDATE выдан только на колонку `message` (column grant) + политика owner/admin | **Не эксплуатируется**: статус, ответ админа, `admin_id` менять нельзя — не выданы UPDATE-грантом. При проверке выгрузки ошибочно сочтено | — |
 | **D15** | `delete-account` | `OPTIONS` → 500 | Удаление аккаунта может быть сломано (требование Google Play) | Edge Function |
 | **D16** | Release APK | Подписан `signingConfigs.debug` (H5 отчёта) | Невозможна ротация/защита ключа, Play может отклонить | Сборка |
 
@@ -89,8 +90,16 @@
 - Уникальный частичный индекс `messages_sender_client_id_key (sender_id, client_message_id) WHERE client_message_id IS NOT NULL` — на месте.
 - `e2ee_key_backups`, `message_deletions`, `user_consents` — RLS и гранты соответствуют.
 - `private.is_admin()` — `SECURITY DEFINER`, `search_path=''`; `admin_profiles`/`admin_user_emails`/`admin_profile_names` проверяют админа внутри.
+
+### Отсутствующие миграции в production (подтверждение drift)
+
+Выгрузка 2026-11-30 показала, что в production **не были применены**:
+- `20260926000002_undo_skip.sql` — отсутствовала политика `«Отмена своего скипа»` → D19.
+- `20260926000003_age_gate.sql` — отсутствовал триггер `check_profile_age` → D02.
+- Базовый индекс `matches_unique_pair` (`LEAST/GREATEST(user_a,user_b)`) отсутствовал → D18.
+- `20260926000000_lock_down_profiles.sql` — применён (сохранён с учётом 63-байтного обрезания имён).
 - `chat-images` и `report-images` приватные, политики на `storage.objects` корректны.
-- `matches_insert_qual = null`, `with_check = (auth.uid() = user_a)` — то есть H1 не «потерялся при пересоздании», а именно так и было спроектировано.
+- `matches_insert_qual = null`, `with_check = (auth.uid() = user_a)` — то есть H1 не «потерялся при пересоздании», а именно так и было спроектировано (в старой записи выгрузки; в новом пакете — переписан).
 
 ---
 
@@ -99,6 +108,19 @@
 Порядок: сначала SQL (без APK), затем общий релиз SQL+APK, затем конфиг и функции.
 
 ### S1 — SQL-only, критично (одна транзакция на блок, идемпотентно)
+
+**Статус на 2026-11-30: SQL-пакет создан и проверен, но НЕ применён.**
+
+- Создан `supabase/migrations/20261130000000_stage0_sql_fixes.sql` — полный пакет S1
+  (блоки 1–7: `private.is_admin_user`, исправления `matches`, `profiles`,
+  `nearby_profiles`, отзывы анонимов, переписывание политик, шаблонная политика).
+- Создан `docs/compliance/stage0-fix-preflight.sql` — read-only предварительная проверка.
+- Проверка синтаксиса и логики переходов выполнена в изолированной СУБД (PGlite):
+  прогон блоков 1–7 — успешно, двойной прогон — успешно (идемпотентность),
+  сценарии RLS — «insert pending/rejected», «insert matched stranger» (deny),
+  «insert matched admin», «mutual like», «like back after skip», «unmatch» (deny) — по результату.
+- **Применять в production — только через Supabase SQL Editor** (пошагово по блокам),
+  после успешного `preflight`.
 
 1. **D01 `matches`**
    - `INSERT WITH CHECK`: `auth.uid() = user_a AND (status IN ('pending','rejected') OR (status='matched' AND private.is_admin_user(user_b)))` — сохраняет `support.ts` (мэтч с админом), закрывает чат с произвольным пользователем.
