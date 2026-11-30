@@ -48,4 +48,12 @@ cloud_public_schema.sql
 # stage 0: выгрузка production-инвентаря (не коммитить)
 docs/compliance/stage0-inventory.csv
 docs/compliance/stage0-inventory.json
+
+# stage 0 / compliance: отчёты, инвентарь, preflight/postflight SQL, выгрузки (не коммитить)
+docs/compliance/stage0-*.md
+docs/compliance/stage0-*.sql
+docs/compliance/stage0-*.csv
+docs/compliance/security-audit-*.md
+docs/compliance/status-*.html
+docs/compliance/status-*.pdf
 docs/
