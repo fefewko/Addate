@@ -91,7 +91,167 @@ type RTCSessionDescriptionLike = {
   sdp?: string;
 };
 
-const ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
+// ICE-серверы: STUN + собственный TURN (turn.addate.ru).
+//
+// Зачем TURN: STUN помогает участникам узнать внешние адреса, но если оба
+// телефона за симметричным NAT / мобильным оператором с CGNAT, прямое
+// P2P-соединение не собирается. TURN ретранслирует медиа через наш сервер —
+// соединение работает всегда, ценой трафика на VPS. Медиа по-прежнему
+// шифруется DTLS-SRTP end-to-end: TURN видит только зашифрованные пакеты.
+//
+// coturn настроен с use-auth-secret (REST API), поэтому логин и пароль
+// одноразовые и живут ограниченное время:
+//   username   = "<unix-время истечения>:<user id>"
+//   credential = base64(HMAC-SHA1(secret, username))
+// Секрет в APK не кладём: его выдаёт серверная функция public.turn_credentials()
+// (SECURITY DEFINER, секрет лежит в private.turn_settings и клиенту недоступен).
+// Приложение запрашивает креды перед установкой соединения и кэширует их до
+// истечения срока.
+//
+// Переменные окружения (необязательные):
+//   EXPO_PUBLIC_STUN_URLS=stun:stun.l.google.com:19302
+//   EXPO_PUBLIC_TURN_URLS + EXPO_PUBLIC_TURN_USERNAME + EXPO_PUBLIC_TURN_CREDENTIAL
+//     — ручной режим для локальной отладки, когда RPC ещё не применён;
+//   EXPO_PUBLIC_TURN_FORCE_RELAY=true — «только через релей», чтобы проверить,
+//     что TURN действительно работает.
+//
+// Если ни RPC, ни статические креды недоступны, приложение работает на одном
+// STUN — ровно как раньше, звонок не ломается.
+type IceServerConfig = {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+};
+
+type TurnCredentials = {
+  username: string;
+  credential: string;
+  urls: string[];
+  stun?: string[];
+  ttl?: number;
+};
+
+const DEFAULT_STUN = 'stun:stun.l.google.com:19302';
+// Кэш кред не должен жить меньше минуты (иначе RPC на каждый звонок) и
+// обновляется чуть раньше реального истечения, чтобы не отправить протухший
+// логин в момент установки соединения.
+const TURN_CACHE_MIN_MS = 60_000;
+const TURN_CACHE_SAFETY_MS = 120_000;
+
+function envList(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+const STUN_URLS = envList(process.env.EXPO_PUBLIC_STUN_URLS);
+const STATIC_TURN_URLS = envList(process.env.EXPO_PUBLIC_TURN_URLS);
+const STATIC_TURN_USERNAME = (process.env.EXPO_PUBLIC_TURN_USERNAME ?? '').trim();
+const STATIC_TURN_CREDENTIAL = (process.env.EXPO_PUBLIC_TURN_CREDENTIAL ?? '').trim();
+const TURN_FORCE_RELAY = (process.env.EXPO_PUBLIC_TURN_FORCE_RELAY ?? '').trim().toLowerCase() === 'true';
+
+let turnCache: { servers: IceServerConfig[]; expiresAt: number } | null = null;
+
+function stunServers(extra: string[] = []): IceServerConfig[] {
+  const urls = [...extra, ...STUN_URLS];
+  if (!urls.length) urls.push(DEFAULT_STUN);
+  return [{ urls }];
+}
+
+function staticTurnServer(): IceServerConfig | null {
+  if (!STATIC_TURN_URLS.length) return null;
+  if (!STATIC_TURN_USERNAME && !STATIC_TURN_CREDENTIAL) return null;
+  return {
+    urls: STATIC_TURN_URLS,
+    ...(STATIC_TURN_USERNAME ? { username: STATIC_TURN_USERNAME } : {}),
+    ...(STATIC_TURN_CREDENTIAL ? { credential: STATIC_TURN_CREDENTIAL } : {}),
+  };
+}
+
+// Серверная выдача временных кред. Ошибка/отсутствие функции — не повод
+// рвать звонок: просто остаёмся на STUN.
+async function fetchTurnCredentials(): Promise<TurnCredentials | null> {
+  try {
+    const { data, error } = await supabase.rpc('turn_credentials');
+    if (error) {
+      log.debug('RTC-CALL: turn_credentials недоступен:', error.message);
+      return null;
+    }
+    if (!data || typeof data !== 'object') return null;
+    const payload = data as Partial<TurnCredentials>;
+    if (
+      typeof payload.username !== 'string' ||
+      typeof payload.credential !== 'string' ||
+      !Array.isArray(payload.urls) ||
+      !payload.urls.length ||
+      payload.urls.some((url) => typeof url !== 'string')
+    ) {
+      log.debug('RTC-CALL: turn_credentials вернул неожиданный ответ');
+      return null;
+    }
+    return {
+      username: payload.username,
+      credential: payload.credential,
+      urls: payload.urls,
+      stun: Array.isArray(payload.stun) ? payload.stun.filter((url) => typeof url === 'string') : undefined,
+      ttl: typeof payload.ttl === 'number' ? payload.ttl : undefined,
+    };
+  } catch (e) {
+    log.debug('RTC-CALL: turn_credentials ошибка:', errorMessage(e));
+    return null;
+  }
+}
+
+async function resolveIceServers(): Promise<IceServerConfig[]> {
+  if (turnCache && turnCache.expiresAt > Date.now()) return turnCache.servers;
+
+  const fromServer = await fetchTurnCredentials();
+  if (fromServer) {
+    const servers = stunServers(fromServer.stun ?? []);
+    servers.push({
+      urls: fromServer.urls,
+      username: fromServer.username,
+      credential: fromServer.credential,
+    });
+    const ttlMs = (fromServer.ttl ?? 3600) * 1000 - TURN_CACHE_SAFETY_MS;
+    turnCache = {
+      servers,
+      expiresAt: Date.now() + Math.max(ttlMs, TURN_CACHE_MIN_MS),
+    };
+    return servers;
+  }
+
+  const manualTurn = staticTurnServer();
+  if (manualTurn) {
+    turnCache = { servers: [...stunServers(), manualTurn], expiresAt: Date.now() + TURN_CACHE_MIN_MS };
+    return turnCache.servers;
+  }
+
+  return stunServers();
+}
+
+// Строка для журнала звонка. Секреты не печатаем — только факт авторизации.
+function describeIceServers(servers: IceServerConfig[]): string {
+  let stun = 0;
+  let turn = 0;
+  let auth = false;
+  for (const server of servers) {
+    const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+    for (const url of urls) {
+      if (url.startsWith('turn:') || url.startsWith('turns:')) {
+        turn += 1;
+        if (server.username) auth = true;
+      } else {
+        stun += 1;
+      }
+    }
+  }
+  const parts = [`stun:${stun}`, `turn:${turn}${turn ? (auth ? ' (auth)' : ' (no auth)') : ''}`];
+  if (TURN_FORCE_RELAY) parts.push('relay-only');
+  return parts.join(', ');
+}
 
 // Сколько ждём, пока вызываемый откроет экран и подтвердит готовность.
 const READY_TIMEOUT_MS = 25_000;
@@ -401,7 +561,12 @@ export class EncryptedCall {
     this.logLine('запрашиваю микрофон');
     const rtc = await loadRtcModule();
     const stream = await rtc.mediaDevices.getUserMedia({ audio: true, video: false });
-    const pc = new rtc.RTCPeerConnection({ iceServers: ICE_SERVERS });
+    const iceServers = await resolveIceServers();
+    this.logLine('ICE-конфигурация', describeIceServers(iceServers));
+    const pc = new rtc.RTCPeerConnection({
+      iceServers: iceServers as any,
+      ...(TURN_FORCE_RELAY ? { iceTransportPolicy: 'relay' as const } : {}),
+    });
     this.localStream = stream;
     const track = stream.getAudioTracks()[0];
     if (!track) throw new Error('Микрофон не вернул аудиодорожку.');
