@@ -91,7 +91,31 @@ type RTCSessionDescriptionLike = {
   sdp?: string;
 };
 
-const ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
+const FALLBACK_ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+];
+
+type IceServerConfig = {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+};
+
+async function getIceServers(): Promise<IceServerConfig[]> {
+  const { data, error } = await supabase.functions.invoke<{
+    iceServers?: IceServerConfig[];
+  }>('turn-credentials');
+
+  if (error) {
+    throw error;
+  }
+
+  if (!Array.isArray(data?.iceServers) || data.iceServers.length === 0) {
+    throw new Error('TURN Function вернула пустой список ICE-серверов.');
+  }
+
+  return data.iceServers;
+}
 
 // Сколько ждём, пока вызываемый откроет экран и подтвердит готовность.
 const READY_TIMEOUT_MS = 25_000;
@@ -401,7 +425,17 @@ export class EncryptedCall {
     this.logLine('запрашиваю микрофон');
     const rtc = await loadRtcModule();
     const stream = await rtc.mediaDevices.getUserMedia({ audio: true, video: false });
-    const pc = new rtc.RTCPeerConnection({ iceServers: ICE_SERVERS });
+    let iceServers: IceServerConfig[];
+
+    try {
+      iceServers = await getIceServers();
+      this.logLine('TURN: временные ICE-реквизиты получены');
+    } catch (e) {
+      this.logLine('TURN: ошибка получения реквизитов, использую резервный STUN', errorMessage(e));
+      iceServers = FALLBACK_ICE_SERVERS;
+    }
+
+    const pc = new rtc.RTCPeerConnection({ iceServers });
     this.localStream = stream;
     const track = stream.getAudioTracks()[0];
     if (!track) throw new Error('Микрофон не вернул аудиодорожку.');
