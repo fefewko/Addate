@@ -171,15 +171,31 @@ function staticTurnServer(): IceServerConfig | null {
 }
 
 // Серверная выдача временных кред. Ошибка/отсутствие функции — не повод
-// рвать звонок: просто остаёмся на STUN.
-async function fetchTurnCredentials(): Promise<TurnCredentials | null> {
+// рвать звонок: просто остаёмся на STUN. Причину возвращаем строкой, чтобы
+// она попала в журнал звонка (log.debug в релизной сборке отключён, и без
+// этого на устройстве видно только «turn:0» без объяснения).
+const TURN_RPC_TIMEOUT_MS = 8_000;
+
+type TurnLookup = {
+  creds: TurnCredentials | null;
+  reason: string;
+};
+
+async function fetchTurnCredentials(): Promise<TurnLookup> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), TURN_RPC_TIMEOUT_MS) : null;
   try {
-    const { data, error } = await supabase.rpc('turn_credentials');
-    if (error) {
-      log.debug('RTC-CALL: turn_credentials недоступен:', error.message);
-      return null;
+    let request: any = supabase.rpc('turn_credentials');
+    if (controller && request && typeof request.abortSignal === 'function') {
+      request = request.abortSignal(controller.signal);
     }
-    if (!data || typeof data !== 'object') return null;
+    const { data, error } = await request;
+    if (error) {
+      return { creds: null, reason: `RPC ошибка: ${error.message}` };
+    }
+    if (!data || typeof data !== 'object') {
+      return { creds: null, reason: 'RPC вернул null (нет строки в private.turn_settings или enabled=false)' };
+    }
     const payload = data as Partial<TurnCredentials>;
     if (
       typeof payload.username !== 'string' ||
@@ -188,48 +204,62 @@ async function fetchTurnCredentials(): Promise<TurnCredentials | null> {
       !payload.urls.length ||
       payload.urls.some((url) => typeof url !== 'string')
     ) {
-      log.debug('RTC-CALL: turn_credentials вернул неожиданный ответ');
-      return null;
+      return { creds: null, reason: 'RPC вернул неожиданный ответ' };
     }
     return {
-      username: payload.username,
-      credential: payload.credential,
-      urls: payload.urls,
-      stun: Array.isArray(payload.stun) ? payload.stun.filter((url) => typeof url === 'string') : undefined,
-      ttl: typeof payload.ttl === 'number' ? payload.ttl : undefined,
+      creds: {
+        username: payload.username,
+        credential: payload.credential,
+        urls: payload.urls,
+        stun: Array.isArray(payload.stun) ? payload.stun.filter((url) => typeof url === 'string') : undefined,
+        ttl: typeof payload.ttl === 'number' ? payload.ttl : undefined,
+      },
+      reason: `креды получены (ttl ${typeof payload.ttl === 'number' ? payload.ttl : 3600} c)`,
     };
   } catch (e) {
-    log.debug('RTC-CALL: turn_credentials ошибка:', errorMessage(e));
-    return null;
+    const timedOut = controller?.signal.aborted === true;
+    return {
+      creds: null,
+      reason: timedOut ? `RPC таймаут ${TURN_RPC_TIMEOUT_MS / 1000} c` : `RPC сбой: ${errorMessage(e)}`,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
-async function resolveIceServers(): Promise<IceServerConfig[]> {
-  if (turnCache && turnCache.expiresAt > Date.now()) return turnCache.servers;
+type IceResolution = {
+  servers: IceServerConfig[];
+  reason: string;
+};
 
-  const fromServer = await fetchTurnCredentials();
-  if (fromServer) {
-    const servers = stunServers(fromServer.stun ?? []);
+async function resolveIceServers(): Promise<IceResolution> {
+  if (turnCache && turnCache.expiresAt > Date.now()) {
+    return { servers: turnCache.servers, reason: 'креды из кэша' };
+  }
+
+  const { creds, reason } = await fetchTurnCredentials();
+  if (creds) {
+    const servers = stunServers(creds.stun ?? []);
     servers.push({
-      urls: fromServer.urls,
-      username: fromServer.username,
-      credential: fromServer.credential,
+      urls: creds.urls,
+      username: creds.username,
+      credential: creds.credential,
     });
-    const ttlMs = (fromServer.ttl ?? 3600) * 1000 - TURN_CACHE_SAFETY_MS;
+    const ttlMs = (creds.ttl ?? 3600) * 1000 - TURN_CACHE_SAFETY_MS;
     turnCache = {
       servers,
       expiresAt: Date.now() + Math.max(ttlMs, TURN_CACHE_MIN_MS),
     };
-    return servers;
+    return { servers, reason };
   }
 
   const manualTurn = staticTurnServer();
   if (manualTurn) {
     turnCache = { servers: [...stunServers(), manualTurn], expiresAt: Date.now() + TURN_CACHE_MIN_MS };
-    return turnCache.servers;
+    return { servers: turnCache.servers, reason: `${reason}; взяты вручную заданные креды из .env` };
   }
 
-  return stunServers();
+  return { servers: stunServers(), reason: `${reason}; TURN не используется, звонок пойдёт только по STUN` };
 }
 
 // Строка для журнала звонка. Секреты не печатаем — только факт авторизации.
@@ -561,10 +591,11 @@ export class EncryptedCall {
     this.logLine('запрашиваю микрофон');
     const rtc = await loadRtcModule();
     const stream = await rtc.mediaDevices.getUserMedia({ audio: true, video: false });
-    const iceServers = await resolveIceServers();
-    this.logLine('ICE-конфигурация', describeIceServers(iceServers));
+    const ice = await resolveIceServers();
+    this.logLine('TURN', ice.reason);
+    this.logLine('ICE-конфигурация', describeIceServers(ice.servers));
     const pc = new rtc.RTCPeerConnection({
-      iceServers: iceServers as any,
+      iceServers: ice.servers as any,
       ...(TURN_FORCE_RELAY ? { iceTransportPolicy: 'relay' as const } : {}),
     });
     this.localStream = stream;
