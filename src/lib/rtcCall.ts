@@ -108,6 +108,12 @@ type RTCSessionDescriptionLike = {
 // Приложение запрашивает креды перед установкой соединения и кэширует их до
 // истечения срока.
 //
+// Порядок получения кред:
+//   1. RPC public.turn_credentials() — основной путь;
+//   2. Edge Function turn-credentials — резерв, если RPC недоступен;
+//   3. EXPO_PUBLIC_TURN_* — ручной режим для локальной отладки;
+//   4. STUN — если ничего не сработало (звонок не ломается).
+//
 // Переменные окружения (необязательные):
 //   EXPO_PUBLIC_STUN_URLS=stun:stun.l.google.com:19302
 //   EXPO_PUBLIC_TURN_URLS + EXPO_PUBLIC_TURN_USERNAME + EXPO_PUBLIC_TURN_CREDENTIAL
@@ -232,6 +238,32 @@ type IceResolution = {
   reason: string;
 };
 
+// Резервный путь выдачи TURN-кред: Edge Function turn-credentials (ветка
+// origin/master). Она отвечает готовым списком iceServers, включая временные
+// логин/пароль. Нужна, если RPC turn_credentials() недоступен (например, в
+// проекте не применена миграция или в private.turn_settings нет секрета), но
+// функция задеплоена. Ошибка функции не ломает звонок: остаёмся на STUN.
+const TURN_FUNCTION_CACHE_MS = 10 * 60_000;
+
+async function fetchIceServersFromFunction(): Promise<IceServerConfig[] | null> {
+  try {
+    const { data, error } = await supabase.functions.invoke<{ iceServers?: IceServerConfig[] }>(
+      'turn-credentials',
+    );
+    if (error) return null;
+    const list = data?.iceServers;
+    if (!Array.isArray(list) || !list.length) return null;
+    const valid = list.filter((server) => {
+      if (!server) return false;
+      const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+      return urls.length > 0 && urls.every((url) => typeof url === 'string' && url.length > 0);
+    });
+    return valid.length ? valid : null;
+  } catch {
+    return null;
+  }
+}
+
 async function resolveIceServers(): Promise<IceResolution> {
   if (turnCache && turnCache.expiresAt > Date.now()) {
     return { servers: turnCache.servers, reason: 'креды из кэша' };
@@ -251,6 +283,12 @@ async function resolveIceServers(): Promise<IceResolution> {
       expiresAt: Date.now() + Math.max(ttlMs, TURN_CACHE_MIN_MS),
     };
     return { servers, reason };
+  }
+
+  const fromFunction = await fetchIceServersFromFunction();
+  if (fromFunction) {
+    turnCache = { servers: fromFunction, expiresAt: Date.now() + TURN_FUNCTION_CACHE_MS };
+    return { servers: fromFunction, reason: `${reason}; взяты из Edge Function turn-credentials` };
   }
 
   const manualTurn = staticTurnServer();
