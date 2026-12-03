@@ -37,6 +37,11 @@ import type { RTCPeerConnection, MediaStream, MediaStreamTrack } from 'react-nat
 import type { RealtimeChannel } from '@supabase/realtime-js';
 import { supabase } from './supabase';
 import { errorMessage, log } from './log';
+import {
+  isCallBackgroundAvailable,
+  startCallBackground,
+  stopCallBackground,
+} from './callBackground';
 
 type RtcModule = typeof import('react-native-webrtc');
 
@@ -388,6 +393,8 @@ export class EncryptedCall {
   private handlers: EncryptedCallHandlers = {};
   private byeSent = false;
   private ending = false;
+  private backgroundStarted = false;
+  private microphonePermissionChecked = false;
   private logs: string[] = [];
 
   constructor(params: EncryptedCallParams & { myId: string }) {
@@ -435,6 +442,9 @@ export class EncryptedCall {
   private fail(message: string): void {
     if (this.ending || this.state === 'ended') return;
     this.logLine('ОШИБКА:', message);
+    // Если сервис уже успел запуститься, снимаем его сразу: экран останется
+    // с ошибкой, но постоянное уведомление и wakelock не должны висеть.
+    void this.disableCallBackground();
     this.handlers.onError?.(message);
     this.emitState('failed');
   }
@@ -613,11 +623,38 @@ export class EncryptedCall {
 
   private async ensureMicrophonePermission(): Promise<void> {
     if (Platform.OS !== 'android') return;
+    if (this.microphonePermissionChecked) return;
     const result = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
     this.logLine('разрешение на микрофон', result);
     if (result !== PermissionsAndroid.RESULTS.GRANTED) {
       throw new Error('Нет разрешения на микрофон. Разрешите его в настройках приложения.');
     }
+    this.microphonePermissionChecked = true;
+  }
+
+  // Включаем foreground service до получения микрофона: с этого момента
+  // процесс и сеть защищены от засыпания при выключенном экране. Ошибка не
+  // фатальна — звонок продолжится, просто без этой защиты.
+  private async enableCallBackground(): Promise<void> {
+    if (this.backgroundStarted) return;
+    const available = isCallBackgroundAvailable();
+    const started = await startCallBackground();
+    this.backgroundStarted = started;
+    this.logLine(
+      'фоновый режим',
+      started
+        ? 'включён'
+        : available
+          ? 'не удалось включить'
+          : 'недоступен в этой сборке',
+    );
+  }
+
+  private async disableCallBackground(): Promise<void> {
+    if (!this.backgroundStarted) return;
+    this.backgroundStarted = false;
+    await stopCallBackground();
+    this.logLine('фоновый режим', 'выключен');
   }
 
   private async setupPeer(): Promise<RTCPeerConnection> {
@@ -625,6 +662,7 @@ export class EncryptedCall {
       throw new Error('Звонки в веб-версии пока недоступны: WebRTC runtime для браузера не подключён.');
     }
     await this.ensureMicrophonePermission();
+    await this.enableCallBackground();
 
     this.logLine('запрашиваю микрофон');
     const rtc = await loadRtcModule();
@@ -836,6 +874,13 @@ export class EncryptedCall {
       peer: shortId(this.peerId),
     });
 
+    // Разрешение и foreground service берём сразу, пока экран точно активен.
+    // Если отложить это до ответа собеседника, пользователь может успеть
+    // заблокировать экран, и Android 14 не разрешит запустить сервис типа
+    // microphone из фона. В setupPeer() оба шага идемпотентны.
+    await this.ensureMicrophonePermission();
+    await this.enableCallBackground();
+
     if (!(await this.ensureChannel())) return;
 
     const ready = this.waitForReady();
@@ -847,8 +892,14 @@ export class EncryptedCall {
     }
     this.logLine('собеседник готов, отправляю offer');
 
-    const pc = await this.setupPeer();
-    this.pc = pc;
+    let pc: RTCPeerConnection;
+    try {
+      pc = await this.setupPeer();
+      this.pc = pc;
+    } catch (e) {
+      this.fail('Не удалось подготовить соединение: ' + errorMessage(e));
+      return;
+    }
 
     try {
       const offer: any = await pc.createOffer({
@@ -894,8 +945,14 @@ export class EncryptedCall {
       return;
     }
 
-    const pc = await this.setupPeer();
-    this.pc = pc;
+    let pc: RTCPeerConnection;
+    try {
+      pc = await this.setupPeer();
+      this.pc = pc;
+    } catch (e) {
+      this.fail('Не удалось подготовить соединение: ' + errorMessage(e));
+      return;
+    }
 
     try {
       await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
@@ -933,6 +990,7 @@ export class EncryptedCall {
 
   async endCall(): Promise<void> {
     this.ending = true;
+    await this.disableCallBackground();
     const shouldSignalBye =
       !this.byeSent && (this.state === 'outgoing' || this.state === 'incoming' || this.state === 'connecting' || this.state === 'active');
     if (shouldSignalBye) {

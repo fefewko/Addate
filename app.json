@@ -2,7 +2,7 @@
   "expo": {
     "name": "ADDate",
     "slug": "ADDate",
-    "version": "0.0.43",
+    "version": "0.0.44",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "scheme": "addate",
@@ -64,7 +64,8 @@
           "imageWidth": 120
         }
       ],
-      "expo-secure-store"
+      "expo-secure-store",
+      "./plugins/withCallForegroundService"
     ],
     "experiments": {
       "reactCompiler": true,

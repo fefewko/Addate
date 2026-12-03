@@ -72,6 +72,18 @@ export async function registerForPushNotifications(): Promise<void> {
         lockscreenVisibility: Notifications.AndroidNotificationVisibility.PRIVATE,
         showBadge: false,
       });
+
+      // Постоянное уведомление foreground service во время звонка. Канал
+      // создаётся и в нативном сервисе, но здесь он появляется в настройках
+      // уведомлений приложения с понятным названием и без звука.
+      await Notifications.setNotificationChannelAsync('call_ongoing', {
+        name: 'Звонки',
+        description: 'Постоянное уведомление, пока идёт звонок.',
+        importance: Notifications.AndroidImportance.LOW,
+        lockscreenVisibility: Notifications.AndroidNotificationVisibility.PRIVATE,
+        showBadge: false,
+        enableVibrate: false,
+      });
     }
 
     const projectId = Constants.expoConfig?.extra?.eas?.projectId;
