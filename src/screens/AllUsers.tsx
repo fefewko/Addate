@@ -21,6 +21,17 @@ import {
 } from '../lib/messageApi';
 import { useChatMessages, type ChatMessage } from '../lib/useChatMessages';
 import LoadError from '../ui/LoadError';
+import CachedPhoto from '../ui/CachedPhoto';
+import { getAuthUser } from '../lib/authUser';
+import {
+  appendCachedFeed,
+  loadCachedFeed,
+  loadCachedMatches,
+  loadCachedPeerId,
+  replaceCachedFeed,
+  saveCachedMatches,
+  saveCachedProfileCards,
+} from '../lib/cache';
 import { SOBRIETY_LABEL, SOBRIETY_OPTIONS, SUBSTANCE_OPTIONS, SobrietyStatus, calcAge, formatDistance } from '../lib/profileDisplay';
 import { colors } from '../lib/theme';
 
@@ -44,6 +55,24 @@ type Profile = {
 type FeedRow = Omit<Profile, 'distanceKm'> & { distance_km: number | null };
 
 type MatchInfo = { matchId: string; status: 'pending' | 'matched' | 'rejected' };
+
+function toProfile(row: FeedRow): Profile {
+  return { ...row, distanceKm: row.distance_km ?? undefined };
+}
+
+function buildMatchMap(
+  userId: string,
+  rows: { id: string; user_a: string; user_b: string; status?: string | null }[]
+): Map<string, MatchInfo> {
+  const map = new Map<string, MatchInfo>();
+  rows.forEach((m) => {
+    const status =
+      m.status === 'matched' || m.status === 'rejected' ? m.status : 'pending';
+    const otherId = m.user_a === userId ? m.user_b : m.user_a;
+    map.set(otherId, { matchId: m.id, status });
+  });
+  return map;
+}
 
 const SOBRIETY_FILTER_OPTIONS: { value: SobrietyStatus | 'any'; label: string }[] = [
   { value: 'any', label: 'Любой' },
@@ -269,12 +298,17 @@ function QuickChatModal({
     let cancelled = false;
     setRecipientId(null);
     (async () => {
-      const { data: matchData } = await supabase
+      const { data: matchData, error } = await supabase
         .from('matches')
         .select('user_a, user_b')
         .eq('id', matchId)
         .maybeSingle();
-      if (cancelled || !matchData) return;
+      if (cancelled) return;
+      if (error || !matchData) {
+        const cachedPeer = await loadCachedPeerId(myId, matchId);
+        if (!cancelled && cachedPeer) setRecipientId(cachedPeer);
+        return;
+      }
       setRecipientId(matchData.user_a === myId ? matchData.user_b : matchData.user_a);
     })();
 
@@ -289,12 +323,14 @@ function QuickChatModal({
 
   async function resolveRecipientId(): Promise<string | null> {
     if (!myId || !matchId) return null;
-    const { data: matchData } = await supabase
+    const { data: matchData, error } = await supabase
       .from('matches')
       .select('user_a, user_b')
       .eq('id', matchId)
       .maybeSingle();
-    if (!matchData) return null;
+    if (error || !matchData) {
+      return loadCachedPeerId(myId, matchId);
+    }
     return matchData.user_a === myId ? matchData.user_b : matchData.user_a;
   }
 
@@ -684,31 +720,48 @@ export default function AllUsers() {
     setLoadError(null);
     setExhausted(false);
 
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser();
-
+    const user = await getAuthUser();
     if (!user) {
       setLoading(false);
-      setLoadError(authError?.message || 'Не удалось проверить сессию.');
+      setLoadError('Не удалось проверить сессию.');
       return;
     }
-    setMyId(user.id);
+    const userId = user.id;
+    setMyId(userId);
+
+    const cached = await loadCachedFeed(userId, 'all');
+    const hadCache = cached.length > 0;
+    if (hadCache) {
+      setProfiles(
+        cached.map((entry) => toProfile(entry.payload as unknown as FeedRow))
+      );
+      setExhausted(cached.length < PAGE_SIZE);
+      setLoading(false);
+      setLoadError(null);
+    }
+
+    const cachedMatches = await loadCachedMatches(userId, userId);
+    if (cachedMatches.length > 0) {
+      setMatchMap(buildMatchMap(userId, cachedMatches));
+    }
 
     // Смотрим совпадения в ОБЕ стороны, а не только те, что я сам инициировал —
     // иначе не увидим статус "matched", если встречный лайк пришёл первым от собеседника.
-    const { data: myMatches } = await supabase
+    const { data: myMatches, error: matchesError } = await supabase
       .from('matches')
       .select('id, user_a, user_b, status')
-      .or(`user_a.eq.${user.id},user_b.eq.${user.id}`);
+      .or(`user_a.eq.${userId},user_b.eq.${userId}`);
 
-    const newMatchMap = new Map<string, MatchInfo>();
-    (myMatches || []).forEach((m) => {
-      const otherId = m.user_a === user.id ? m.user_b : m.user_a;
-      newMatchMap.set(otherId, { matchId: m.id, status: m.status });
-    });
-    setMatchMap(newMatchMap);
+    if (!matchesError && myMatches) {
+      const rows = myMatches as {
+        id: string;
+        user_a: string;
+        user_b: string;
+        status?: string | null;
+      }[];
+      setMatchMap(buildMatchMap(userId, rows));
+      void saveCachedMatches(userId, rows);
+    }
 
     // Исключения уходят аргументом RPC, а не в URL: список заблокированных
     // рос без ограничений и примерно после 200 записей переставал помещаться
@@ -716,7 +769,7 @@ export default function AllUsers() {
     const myLocation = await getMyCoordinates();
 
     const { data, error } = await supabase.rpc('feed_profiles', {
-      excluded_ids: [user.id],
+      excluded_ids: [userId],
       viewer_lat: myLocation?.latitude ?? null,
       viewer_lng: myLocation?.longitude ?? null,
       row_limit: PAGE_SIZE,
@@ -725,7 +778,9 @@ export default function AllUsers() {
 
     if (error) {
       setLoading(false);
-      setLoadError('Не удалось загрузить анкеты: ' + error.message);
+      if (!hadCache) {
+        setLoadError('Не удалось загрузить анкеты: ' + error.message);
+      }
       log.warn('Ошибка загрузки списка пользователей:', error.message);
       return;
     }
@@ -735,7 +790,20 @@ export default function AllUsers() {
     setLoading(false);
     setLoadError(null);
     setExhausted(loaded.length < PAGE_SIZE);
-    setProfiles(loaded.map((p) => ({ ...p, distanceKm: p.distance_km ?? undefined })));
+    setProfiles(loaded.map(toProfile));
+
+    void saveCachedProfileCards(
+      userId,
+      loaded as unknown as { id: string; [key: string]: unknown }[]
+    );
+    void replaceCachedFeed(
+      userId,
+      'all',
+      loaded.map((row) => ({
+        profileId: row.id,
+        payload: row as unknown as { id: string; [key: string]: unknown },
+      }))
+    );
   }, []);
 
   // Догрузка следующей страницы при прокрутке до конца списка.
@@ -758,15 +826,26 @@ export default function AllUsers() {
         return;
       }
 
+      const startPosition = profiles.length;
       const loaded = (data || []) as FeedRow[];
       if (loaded.length < PAGE_SIZE) {
         setExhausted(true);
       }
       if (loaded.length > 0) {
-        setProfiles((prev) => [
-          ...prev,
-          ...loaded.map((p) => ({ ...p, distanceKm: p.distance_km ?? undefined })),
-        ]);
+        setProfiles((prev) => [...prev, ...loaded.map(toProfile)]);
+        void appendCachedFeed(
+          myId,
+          'all',
+          startPosition,
+          loaded.map((row) => ({
+            profileId: row.id,
+            payload: row as unknown as { id: string; [key: string]: unknown },
+          }))
+        );
+        void saveCachedProfileCards(
+          myId,
+          loaded as unknown as { id: string; [key: string]: unknown }[]
+        );
       }
     } finally {
       setLoadingMore(false);
@@ -819,12 +898,22 @@ export default function AllUsers() {
     setBusyId(null);
 
     if (result.matchId) {
+      const status = result.matched ? 'matched' : 'pending';
       setMatchMap((prev) =>
         new Map(prev).set(target.id, {
           matchId: result.matchId as string,
-          status: result.matched ? 'matched' : 'pending',
+          status,
         })
       );
+      void saveCachedMatches(myId, [
+        {
+          id: result.matchId,
+          user_a: myId,
+          user_b: target.id,
+          status,
+          matched_at: result.matched ? new Date().toISOString() : null,
+        },
+      ]);
     }
 
     if (result.matched) {
@@ -957,7 +1046,7 @@ export default function AllUsers() {
                 >
                   <View style={styles.photoWrap}>
                     {profile.photo_url ? (
-                      <Image source={{ uri: profile.photo_url }} style={styles.photo} />
+                      <CachedPhoto userId={myId} url={profile.photo_url} style={styles.photo} />
                     ) : (
                       <View style={[styles.photo, styles.photoPlaceholder]}>
                         <Text style={styles.photoPlaceholderText}>

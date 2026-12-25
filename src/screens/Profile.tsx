@@ -1,12 +1,19 @@
 // src/screens/Profile.tsx
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import type { RootNavigation } from '../lib/navigation';
-import { View, Text, TextInput, TouchableOpacity, ScrollView, Image, ActivityIndicator, StyleSheet, Modal, Dimensions } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, ScrollView, ActivityIndicator, StyleSheet, Modal, Dimensions } from 'react-native';
 import { appAlert } from '../lib/alert';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
 import * as ImagePicker from 'expo-image-picker';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { supabase } from '../lib/supabase';
+import { getAuthUser } from '../lib/authUser';
+import {
+  loadCachedMyProfile,
+  saveCachedMyProfile,
+  saveCachedProfileCards,
+} from '../lib/cache';
+import CachedPhoto from '../ui/CachedPhoto';
 import { uploadAvatarPhoto, deleteAvatarPhoto } from '../lib/avatarUpload';
 import LoadError from '../ui/LoadError';
 import { colors } from '../lib/theme';
@@ -83,42 +90,11 @@ export default function Profile() {
     sobrietySince: BirthDateParts;
     substances: string[];
   } | null>(null);
+  const baseProfileRef = useRef<(MyProfileRow & { id?: string }) | null>(null);
 
-  const loadProfile = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
-
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser();
-
-    if (!user) {
-      setLoading(false);
-      setLoadError(authError?.message || 'Не удалось проверить сессию.');
-      return;
-    }
-
-    setUserId(user.id);
-    setEmail(user.email || '');
-
-    const { data, error } = await supabase
-      .rpc('my_profile')
-      .maybeSingle();
-
-    setLoading(false);
-
-    if (error) {
-      setLoadError('Не удалось загрузить профиль: ' + error.message);
-      return;
-    }
-
-    const profile = data as MyProfileRow | null;
-    if (!profile) {
-      setLoadError('Анкета не найдена.');
-      return;
-    }
-
+  const applyProfile = useCallback((profile: MyProfileRow, id: string) => {
+    const withId: MyProfileRow & { id: string } = { ...profile, id };
+    baseProfileRef.current = withId;
     setBirth(isoToParts(profile.birth_date));
     setCity(profile.city || '');
     setHeightCm(profile.height_cm ? String(profile.height_cm) : '');
@@ -129,7 +105,6 @@ export default function Profile() {
     setSubstances(profile.substance_type || []);
     setPhotoUrl(profile.photo_url);
     setAdditionalPhotos(profile.additional_photos || []);
-
     setOriginal({
       city: profile.city || '',
       heightCm: profile.height_cm ? String(profile.height_cm) : '',
@@ -140,6 +115,77 @@ export default function Profile() {
       substances: profile.substance_type || [],
     });
   }, []);
+
+  // Обновляет сохранённую копию своей анкеты после правок/фото, чтобы
+  // следующий запуск (в том числе офлайн) показывал актуальные данные.
+  const persistProfilePatch = useCallback(
+    (patch: Partial<MyProfileRow>) => {
+      const base = baseProfileRef.current;
+      if (!userId || !base) return;
+      const next = { ...base, ...patch, id: userId };
+      baseProfileRef.current = next;
+      void saveCachedMyProfile(userId, next as unknown as Record<string, unknown>);
+      void saveCachedProfileCards(userId, [
+        next as unknown as { id: string; [key: string]: unknown },
+      ]);
+    },
+    [userId]
+  );
+
+  const loadProfile = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+
+    const user = await getAuthUser();
+
+    if (!user) {
+      setLoading(false);
+      setLoadError('Не удалось проверить сессию.');
+      return;
+    }
+
+    const userId = user.id;
+    setUserId(userId);
+    setEmail(user.email || '');
+
+    // Своя анкета: сначала локальный кеш, затем обновление с сервера.
+    const cached = await loadCachedMyProfile(userId);
+    const cachedProfile = cached as unknown as MyProfileRow | null;
+    const hadCache = !!cachedProfile && typeof cachedProfile === 'object';
+    if (hadCache && cachedProfile) {
+      applyProfile(cachedProfile, userId);
+      setLoading(false);
+      setLoadError(null);
+    }
+
+    const { data, error } = await supabase
+      .rpc('my_profile')
+      .maybeSingle();
+
+    setLoading(false);
+
+    if (error) {
+      if (hadCache) {
+        // Офлайн: остаёмся на сохранённой копии, не показывая ошибку.
+        return;
+      }
+      setLoadError('Не удалось загрузить профиль: ' + error.message);
+      return;
+    }
+
+    const profile = data as MyProfileRow | null;
+    if (!profile) {
+      if (hadCache) return;
+      setLoadError('Анкета не найдена.');
+      return;
+    }
+
+    applyProfile(profile, userId);
+    void saveCachedMyProfile(userId, { ...profile, id: userId });
+    void saveCachedProfileCards(userId, [
+      { ...profile, id: userId } as unknown as { id: string; [key: string]: unknown },
+    ]);
+  }, [applyProfile]);
 
   const isDirty =
     original !== null &&
@@ -186,6 +232,7 @@ export default function Profile() {
       if (url) {
         await supabase.from('profiles').update({ photo_url: url }).eq('id', userId);
         setPhotoUrl(url);
+        persistProfilePatch({ photo_url: url });
       }
     } catch (e: any) {
       appAlert.alert('Ошибка', 'Не удалось загрузить фото: ' + e.message);
@@ -222,6 +269,7 @@ export default function Profile() {
         const updated = [...additionalPhotos, url];
         await supabase.from('profiles').update({ additional_photos: updated }).eq('id', userId);
         setAdditionalPhotos(updated);
+        persistProfilePatch({ additional_photos: updated });
       }
     } catch (e: any) {
       appAlert.alert('Ошибка', 'Не удалось загрузить фото: ' + e.message);
@@ -249,6 +297,7 @@ export default function Profile() {
           }
 
           setAdditionalPhotos(updated);
+          persistProfilePatch({ additional_photos: updated });
           // Ссылка убрана из анкеты, но сам файл остался бы в бакете навсегда.
           await deleteAvatarPhoto(url);
         },
@@ -291,6 +340,17 @@ export default function Profile() {
       return;
     }
 
+    const savedPatch: Partial<MyProfileRow> = {
+      city: city.trim() || null,
+      height_cm: heightCm ? parseInt(heightCm, 10) : null,
+      weight_kg: weightKg ? parseInt(weightKg, 10) : null,
+      bio: bio.trim() || null,
+      sobriety_status: sobrietyStatus,
+      sobriety_since: partsToIso(sobrietySince),
+      substance_type: substances.length > 0 ? substances : null,
+    };
+    persistProfilePatch(savedPatch);
+
     setOriginal({
       city,
       heightCm,
@@ -330,7 +390,7 @@ export default function Profile() {
     <ScrollView contentContainerStyle={styles.container}>
       <TouchableOpacity style={styles.photoPicker} onPress={handleChangeMainPhoto} disabled={uploadingPhoto}>
         {photoUrl ? (
-          <Image source={{ uri: photoUrl }} style={styles.photo} />
+          <CachedPhoto userId={userId} url={photoUrl} style={styles.photo} />
         ) : (
           <View style={[styles.photo, styles.photoPlaceholder]}>
             <Text style={styles.photoPlaceholderText}>Добавить фото</Text>
@@ -466,7 +526,7 @@ export default function Profile() {
             }}
             onLongPress={() => handleRemovePhoto(url)}
           >
-            <Image source={{ uri: url }} style={styles.thumb} />
+            <CachedPhoto userId={userId} url={url} style={styles.thumb} />
           </TouchableOpacity>
         ))}
         {additionalPhotos.length < MAX_ADDITIONAL_PHOTOS && (
@@ -496,6 +556,7 @@ export default function Profile() {
       visible={viewerVisible}
       photos={[photoUrl, ...additionalPhotos].filter((p): p is string => !!p)}
       startIndex={viewerIndex}
+      userId={userId}
       onClose={() => setViewerVisible(false)}
     />
     </>
@@ -506,11 +567,13 @@ function PhotoViewerModal({
   visible,
   photos,
   startIndex,
+  userId,
   onClose,
 }: {
   visible: boolean;
   photos: string[];
   startIndex: number;
+  userId: string | null;
   onClose: () => void;
 }) {
   const scrollRef = React.useRef<ScrollView>(null);
@@ -545,7 +608,12 @@ function PhotoViewerModal({
         >
           {photos.map((url, i) => (
             <View key={i} style={{ width: screenWidth, justifyContent: 'center', alignItems: 'center' }}>
-              <Image source={{ uri: url }} style={styles.viewerImage} resizeMode="contain" />
+              <CachedPhoto
+                userId={userId}
+                url={url}
+                style={styles.viewerImage}
+                resizeMode="contain"
+              />
             </View>
           ))}
         </ScrollView>

@@ -2,7 +2,7 @@
   "expo": {
     "name": "ADDate",
     "slug": "ADDate",
-    "version": "0.0.45",
+    "version": "0.0.46",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "scheme": "addate",
@@ -65,7 +65,18 @@
         }
       ],
       "expo-secure-store",
-      "./plugins/withCallForegroundService"
+      "./plugins/withCallForegroundService",
+      [
+        "expo-sqlite",
+        {
+          "android": {
+            "useSQLCipher": true
+          },
+          "ios": {
+            "useSQLCipher": true
+          }
+        }
+      ]
     ],
     "experiments": {
       "reactCompiler": true,

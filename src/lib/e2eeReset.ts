@@ -17,6 +17,7 @@ import { appAlert } from './alert';
 import { log } from './log';
 import { resetIdentity } from './e2ee';
 import { refreshKeyBackupAfterReset } from './keyBackup';
+import { clearCachedMessages } from './cache';
 
 export function offerKeyReset(
   userId: string,
@@ -34,6 +35,10 @@ export function offerKeyReset(
         onPress: async () => {
           try {
             await resetIdentity(userId);
+            // Старые сообщения зашифрованы прежним ключом и новым уже не
+            // расшифруются: локальную историю переписки сбрасываем, чтобы
+            // офлайн-кеш не показывал их как нечитаемые.
+            await clearCachedMessages(userId);
             // Копия должна соответствовать новому ключу: иначе следующий
             // вход на новом устройстве вернул бы потерянный старый ключ и
             // сделал нечитаемыми сообщения, отправленные после замены.

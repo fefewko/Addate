@@ -4,7 +4,6 @@ import type { RootNavigation, RootParamList } from '../lib/navigation';
 import {
   View,
   Text,
-  Image,
   ScrollView,
   TouchableOpacity,
   StyleSheet,
@@ -14,6 +13,14 @@ import {
 import { useNavigation, useRoute } from '@react-navigation/native';
 import type { RouteProp } from '@react-navigation/native';
 import { supabase } from '../lib/supabase';
+import { getAuthUser } from '../lib/authUser';
+import {
+  loadCachedMatches,
+  loadCachedProfileCard,
+  saveCachedMatches,
+  saveCachedProfileCards,
+} from '../lib/cache';
+import CachedPhoto from '../ui/CachedPhoto';
 import LoadError from '../ui/LoadError';
 import { getMyCoordinates } from '../lib/location';
 import { SOBRIETY_LABEL, SUBSTANCE_LABEL, SobrietyStatus, calcAge, formatDate, formatLastActive } from '../lib/profileDisplay';
@@ -47,6 +54,7 @@ export default function ProfileDetail() {
   const { profileId, fromChat } = route.params;
 
   const [profile, setProfile] = useState<FullProfile | null>(null);
+  const [myId, setMyId] = useState<string | null>(null);
   const [distanceKm, setDistanceKm] = useState<number | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -58,17 +66,41 @@ export default function ProfileDetail() {
     setLoading(true);
     setLoadError(null);
 
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser();
-
+    const user = await getAuthUser();
     if (!user) {
       setLoading(false);
-      setLoadError(authError?.message || 'Не удалось проверить сессию.');
+      setLoadError('Не удалось проверить сессию.');
       return;
     }
+    const userId = user.id;
+    setMyId(userId);
 
+    // 1. Локальный кеш: анкета и статус совпадения показываются сразу.
+    const cached = await loadCachedProfileCard(userId, profileId);
+    const hadCache = !!cached;
+    if (cached) {
+      setProfile(cached as unknown as FullProfile);
+      setLoading(false);
+      setLoadError(null);
+    }
+
+    const cachedMatches = await loadCachedMatches(userId, userId);
+    const cachedMatch = cachedMatches.find(
+      (m) =>
+        (m.user_a === userId && m.user_b === profileId) ||
+        (m.user_a === profileId && m.user_b === userId)
+    );
+    if (cachedMatch) {
+      const status =
+        cachedMatch.status === 'pending' ||
+        cachedMatch.status === 'matched' ||
+        cachedMatch.status === 'rejected'
+          ? cachedMatch.status
+          : 'pending';
+      setMatchInfo({ matchId: cachedMatch.id, status });
+    }
+
+    // 2. Сеть поверх кеша.
     const { data, error } = await supabase
       .from('profile_cards')
       .select(
@@ -79,20 +111,46 @@ export default function ProfileDetail() {
 
     if (error) {
       setLoading(false);
-      setLoadError('Не удалось загрузить анкету: ' + error.message);
+      if (!hadCache) {
+        setLoadError('Не удалось загрузить анкету: ' + error.message);
+      }
       return;
     }
 
-    if (data) setProfile(data as FullProfile);
+    if (data) {
+      setProfile(data as FullProfile);
+      void saveCachedProfileCards(userId, [
+        data as unknown as { id: string; [key: string]: unknown },
+      ]);
+    }
 
     // Проверяем совпадение в ОБЕ стороны — иначе не узнаем про matched,
     // если собеседник лайкнул первым.
-    const { data: existingMatch } = await supabase
+    const { data: existingMatch, error: matchError } = await supabase
       .from('matches')
-      .select('id, status')
-      .or(`and(user_a.eq.${user.id},user_b.eq.${profileId}),and(user_a.eq.${profileId},user_b.eq.${user.id})`)
+      .select('id, status, user_a, user_b')
+      .or(`and(user_a.eq.${userId},user_b.eq.${profileId}),and(user_a.eq.${profileId},user_b.eq.${userId})`)
       .maybeSingle();
-    setMatchInfo(existingMatch ? { matchId: existingMatch.id, status: existingMatch.status } : null);
+    if (!matchError) {
+      setMatchInfo(
+        existingMatch
+          ? {
+              matchId: existingMatch.id,
+              status: existingMatch.status as 'pending' | 'matched' | 'rejected',
+            }
+          : null
+      );
+      if (existingMatch) {
+        void saveCachedMatches(userId, [
+          existingMatch as {
+            id: string;
+            user_a: string;
+            user_b: string;
+            status: string | null;
+          },
+        ]);
+      }
+    }
 
     const myLocation = await getMyCoordinates();
     if (myLocation) {
@@ -146,7 +204,12 @@ export default function ProfileDetail() {
       {allPhotos.length > 0 ? (
         <ScrollView horizontal pagingEnabled showsHorizontalScrollIndicator={false}>
           {allPhotos.map((url, i) => (
-            <Image key={i} source={{ uri: url }} style={[styles.mainPhoto, { width: screenWidth }]} />
+            <CachedPhoto
+              key={i}
+              userId={myId}
+              url={url}
+              style={[styles.mainPhoto, { width: screenWidth }]}
+            />
           ))}
         </ScrollView>
       ) : (

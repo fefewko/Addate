@@ -19,6 +19,14 @@ import {
   sendEncryptedMessage,
 } from '../lib/messageApi';
 import { useChatMessages, type ChatMessage } from '../lib/useChatMessages';
+import { getAuthUser } from '../lib/authUser';
+import {
+  loadCachedPeerId,
+  loadCachedProfileCard,
+  saveCachedBlocks,
+  saveCachedProfileCards,
+} from '../lib/cache';
+import CachedPhoto from '../ui/CachedPhoto';
 
 type Message = ChatMessage;
 
@@ -79,9 +87,8 @@ export default function Chat() {
 
   useEffect(() => {
     let cancelled = false;
-    supabase.auth
-      .getUser()
-      .then(({ data: { user } }) => {
+    getAuthUser()
+      .then((user) => {
         if (!cancelled && user) setMyId(user.id);
       })
       .catch((e) => log.warn('Не удалось проверить сессию:', e));
@@ -130,7 +137,7 @@ export default function Chat() {
                 style={{ paddingHorizontal: 12, paddingVertical: 4 }}
               >
                 {peerPhoto ? (
-                  <Image source={{ uri: peerPhoto }} style={styles.headerAvatar} />
+                  <CachedPhoto userId={myId} url={peerPhoto} style={styles.headerAvatar} />
                 ) : (
                   <Ionicons name="person-circle-outline" size={26} color={colors.textPrimary} />
                 )}
@@ -139,7 +146,7 @@ export default function Chat() {
           )
         : undefined,
     });
-  }, [navigation, otherName, otherAge, peerId, otherUserId, isSupport, peerName, peerPhoto]);
+  }, [navigation, otherName, otherAge, peerId, otherUserId, isSupport, peerName, peerPhoto, myId]);
 
   useEffect(() => {
     // Аватар и имя собеседника. Нужны и при открытии по ссылке chat/:matchId,
@@ -153,18 +160,45 @@ export default function Chat() {
     }
 
     let cancelled = false;
-    supabase
-      .from('profile_cards')
-      .select('display_name, photo_url, is_admin, profile_hidden')
-      .eq('id', peerId)
-      .maybeSingle()
-      .then(({ data }) => {
-        if (cancelled) return;
-        const hidden = data?.profile_hidden === true;
-        setIsSupport(!!data?.is_admin);
-        setPeerName(hidden ? 'Скрытая анкета' : data?.display_name ?? null);
-        setPeerPhoto(hidden ? null : data?.photo_url ?? null);
-      });
+    const applyCard = (data: {
+      display_name?: string | null;
+      photo_url?: string | null;
+      is_admin?: boolean | null;
+      profile_hidden?: boolean | null;
+    } | null) => {
+      const hidden = data?.profile_hidden === true;
+      setIsSupport(!!data?.is_admin);
+      setPeerName(hidden ? 'Скрытая анкета' : data?.display_name ?? null);
+      setPeerPhoto(hidden ? null : data?.photo_url ?? null);
+    };
+
+    (async () => {
+      const user = await getAuthUser();
+      const { data, error } = await supabase
+        .from('profile_cards')
+        .select('id, display_name, photo_url, is_admin, profile_hidden')
+        .eq('id', peerId)
+        .maybeSingle();
+      if (cancelled) return;
+
+      if (error || !data) {
+        // Офлайн: берём сохранённую копию анкеты.
+        if (user) {
+          const cached = await loadCachedProfileCard(user.id, peerId);
+          if (!cancelled && cached) {
+            applyCard(cached as unknown as Parameters<typeof applyCard>[0]);
+          }
+        }
+        return;
+      }
+
+      applyCard(data);
+      if (user && data) {
+        void saveCachedProfileCards(user.id, [
+          data as unknown as { id: string; [key: string]: unknown },
+        ]);
+      }
+    })();
 
     return () => {
       cancelled = true;
@@ -183,17 +217,20 @@ export default function Chat() {
 
     let cancelled = false;
     (async () => {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
+      const user = await getAuthUser();
       if (!user || cancelled) return;
 
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('matches')
         .select('user_a, user_b')
         .eq('id', matchId)
         .maybeSingle();
-      if (cancelled || !data) return;
+      if (cancelled) return;
+      if (error || !data) {
+        const cachedPeer = await loadCachedPeerId(user.id, matchId);
+        if (!cancelled && cachedPeer) setPeerId(cachedPeer);
+        return;
+      }
 
       setPeerId(data.user_a === user.id ? data.user_b : data.user_a);
     })();
@@ -387,10 +424,14 @@ export default function Chat() {
           style: 'destructive',
           onPress: async () => {
             if (!myId) return;
-            const { error } = await supabase.from('blocks').insert({
-              blocker_id: myId,
-              blocked_id: otherUserId,
-            });
+            const { data: inserted, error } = await supabase
+              .from('blocks')
+              .insert({
+                blocker_id: myId,
+                blocked_id: otherUserId,
+              })
+              .select('id, blocker_id, blocked_id, created_at')
+              .single();
             if (error) {
               if (error.message.includes('Нельзя заблокировать поддержку')) {
                 appAlert.alert('Нельзя заблокировать', 'Аккаунт поддержки заблокировать нельзя.');
@@ -398,6 +439,11 @@ export default function Chat() {
                 appAlert.alert('Ошибка', 'Не удалось заблокировать пользователя.');
               }
               return;
+            }
+            if (inserted) {
+              void saveCachedBlocks(myId, [
+                inserted as { id: string; blocker_id: string; blocked_id: string },
+              ]);
             }
             // ChatList — вкладка нижней навигации, а не экран корневого
             // стека, поэтому идём через Tabs с указанием вложенного экрана.
@@ -547,7 +593,7 @@ export default function Chat() {
 
           const avatar = showAvatar ? (
             peerPhoto ? (
-              <Image source={{ uri: peerPhoto }} style={styles.messageAvatar} />
+              <CachedPhoto userId={myId} url={peerPhoto} style={styles.messageAvatar} />
             ) : (
               <View style={[styles.messageAvatar, styles.messageAvatarPlaceholder]}>
                 <Text style={styles.messageAvatarLetter}>

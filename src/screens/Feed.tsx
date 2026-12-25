@@ -2,12 +2,22 @@
 import React, { useEffect, useLayoutEffect, useState, useCallback } from 'react';
 import type { RootNavigation } from '../lib/navigation';
 import { log } from '../lib/log';
-import { View, Text, Image, TouchableOpacity, StyleSheet, ActivityIndicator, ScrollView } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, ScrollView } from 'react-native';
 import { appAlert } from '../lib/alert';
 import { useNavigation } from '@react-navigation/native';
 import * as Location from 'expo-location';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { supabase } from '../lib/supabase';
+import { getAuthUser } from '../lib/authUser';
+import {
+  loadCachedFeed,
+  removeCachedFeedItem,
+  replaceCachedFeed,
+  saveCachedMatches,
+  saveCachedProfileCards,
+  removeCachedMatch,
+} from '../lib/cache';
+import CachedPhoto from '../ui/CachedPhoto';
 import { getMyCoordinates } from '../lib/location';
 import { likeProfile } from '../lib/matches';
 import { SOBRIETY_LABEL, SUBSTANCE_LABEL, SobrietyStatus, calcAge, formatDistance } from '../lib/profileDisplay';
@@ -32,6 +42,15 @@ type Profile = {
 // Строка, которую возвращает feed_profiles: та же анкета, но с расстоянием
 // от сервера вместо клиентского поля distanceKm.
 type FeedRow = Omit<Profile, 'distanceKm'> & { distance_km: number | null };
+
+function toProfile(row: FeedRow): Profile {
+  return { ...row, distanceKm: row.distance_km ?? undefined };
+}
+
+function toFeedRow(profile: Profile): FeedRow {
+  const { distanceKm, ...rest } = profile;
+  return { ...rest, distance_km: distanceKm ?? null };
+}
 
 export default function Feed() {
   const navigation = useNavigation<RootNavigation>();
@@ -66,30 +85,47 @@ export default function Feed() {
         setLoadError(null);
       }
 
-      const {
-        data: { user },
-        error: authError,
-      } = await supabase.auth.getUser();
+      const user = await getAuthUser();
 
       // Раньше здесь был просто `return`, из-за чего loading навсегда
       // оставался true и экран висел на спиннере при любом сбое сессии.
       if (!user) {
         setLoading(false);
-        setLoadError(authError?.message || 'Не удалось проверить сессию.');
+        setLoadError('Не удалось проверить сессию.');
         return;
       }
 
-      setMyId(user.id);
+      const userId = user.id;
+      setMyId(userId);
 
-      await updateMyLocation(user.id);
+      // Сначала показываем локальный кеш ленты: экран открывается сразу,
+      // даже без сети. Сеть затем обновляет список в фоне.
+      const cached = await loadCachedFeed(userId, 'feed');
+      const hadCache = cached.length > 0;
+      if (hadCache) {
+        setProfiles(
+          cached.map((entry) => toProfile(entry.payload as unknown as FeedRow))
+        );
+        setLoading(false);
+        setLoadError(null);
+      }
+
+      await updateMyLocation(userId);
 
       // Кого я уже поставил лайк/скип, или кто уже совпал со мной (в любом направлении)
-      const { data: actedData } = await supabase
+      const { data: actedData, error: actedError } = await supabase
         .from('matches')
-        .select('user_a, user_b')
-        .or(`user_a.eq.${user.id},user_b.eq.${user.id}`);
+        .select('id, user_a, user_b, status')
+        .or(`user_a.eq.${userId},user_b.eq.${userId}`);
 
-      const actedIds = (actedData || []).map((m) => (m.user_a === user.id ? m.user_b : m.user_a));
+      if (!actedError && actedData) {
+        void saveCachedMatches(
+          userId,
+          actedData as { id: string; user_a: string; user_b: string; status?: string | null }[]
+        );
+      }
+
+      const actedIds = (actedData || []).map((m) => (m.user_a === userId ? m.user_b : m.user_a));
 
       // Анкеты запрашиваем одним вызовом feed_profiles. Список исключений
       // раньше уходил в URL через .not('id','in','(...)') и переставал
@@ -99,7 +135,7 @@ export default function Feed() {
       const myLocation = await getMyCoordinates();
 
       const { data, error } = await supabase.rpc('feed_profiles', {
-        excluded_ids: [user.id, ...actedIds],
+        excluded_ids: [userId, ...actedIds],
         viewer_lat: myLocation?.latitude ?? null,
         viewer_lng: myLocation?.longitude ?? null,
         row_limit: 20,
@@ -107,9 +143,11 @@ export default function Feed() {
       });
 
       if (error) {
-        setLoading(false);
-        setLoadError('Не удалось загрузить анкеты: ' + error.message);
         log.warn('Ошибка загрузки ленты:', error.message);
+        setLoading(false);
+        if (!hadCache) {
+          setLoadError('Не удалось загрузить анкеты: ' + error.message);
+        }
         return;
       }
 
@@ -117,7 +155,21 @@ export default function Feed() {
 
       setLoading(false);
       setLoadError(null);
-      setProfiles(loaded.map((p) => ({ ...p, distanceKm: p.distance_km ?? undefined })));
+      setProfiles(loaded.map(toProfile));
+
+      // Сохраняем в кеш: сами анкеты (для ProfileDetail) и порядок ленты.
+      void saveCachedProfileCards(
+        userId,
+        loaded as unknown as { id: string; [key: string]: unknown }[]
+      );
+      void replaceCachedFeed(
+        userId,
+        'feed',
+        loaded.map((row) => ({
+          profileId: row.id,
+          payload: row as unknown as { id: string; [key: string]: unknown },
+        }))
+      );
     },
     [updateMyLocation]
   );
@@ -165,6 +217,7 @@ export default function Feed() {
     // «Анкет пока нет» и был вынужден жать «Обновить» вручную.
     const dropFromFeed = () => {
       setProfiles((prev) => prev.filter((p) => p.id !== target.id));
+      void removeCachedFeedItem(myId, 'feed', target.id);
       if (profiles.length <= 1) {
         loadFeed(true);
       }
@@ -177,7 +230,12 @@ export default function Feed() {
         .select('id')
         .single();
 
-      if (inserted) setLastSkipped({ matchId: inserted.id, profile: target });
+      if (inserted) {
+        setLastSkipped({ matchId: inserted.id, profile: target });
+        void saveCachedMatches(myId, [
+          { id: inserted.id, user_a: myId, user_b: target.id, status: 'rejected' },
+        ]);
+      }
       dropFromFeed();
       setActingOnId(null);
       return;
@@ -186,6 +244,17 @@ export default function Feed() {
     setLastSkipped(null);
 
     const result = await likeProfile(myId, target.id);
+    if (result.matchId) {
+      void saveCachedMatches(myId, [
+        {
+          id: result.matchId,
+          user_a: myId,
+          user_b: target.id,
+          status: result.matched ? 'matched' : 'pending',
+          matched_at: result.matched ? new Date().toISOString() : null,
+        },
+      ]);
+    }
     dropFromFeed();
     setActingOnId(null);
 
@@ -226,9 +295,26 @@ export default function Feed() {
     setProfiles((prev) => [profile, ...prev]);
     setLastSkipped(null);
 
+    if (myId) {
+      const cached = await loadCachedFeed(myId, 'feed');
+      if (!cached.some((entry) => entry.profileId === profile.id)) {
+        void replaceCachedFeed(myId, 'feed', [
+          {
+            profileId: profile.id,
+            payload: toFeedRow(profile) as unknown as { id: string; [key: string]: unknown },
+          },
+          ...cached,
+        ]);
+      }
+    }
+
     if (error) {
       appAlert.alert('Ошибка', 'Не удалось вернуть анкету: ' + error.message);
       return;
+    }
+
+    if (removed && removed.length > 0 && myId) {
+      void removeCachedMatch(myId, matchId);
     }
 
     if (!removed || removed.length === 0) {
@@ -283,7 +369,7 @@ export default function Feed() {
         onPress={() => navigation.navigate('ProfileDetail', { profileId: current.id })}
       >
         {current.photo_url ? (
-          <Image source={{ uri: current.photo_url }} style={styles.photo} />
+          <CachedPhoto userId={myId} url={current.photo_url} style={styles.photo} />
         ) : (
           <View style={[styles.photo, styles.photoPlaceholder]}>
             <Text style={styles.photoPlaceholderText}>

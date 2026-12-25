@@ -2,11 +2,23 @@
 import React, { useCallback, useState } from 'react';
 import type { RootNavigation } from '../lib/navigation';
 import { log } from '../lib/log';
-import { View, Text, Image, TouchableOpacity, StyleSheet, ActivityIndicator, ScrollView } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, ScrollView } from 'react-native';
 import { appAlert } from '../lib/alert';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { supabase } from '../lib/supabase';
+import { getAuthUser } from '../lib/authUser';
+import {
+  loadCachedBlocks,
+  loadCachedIncomingLikes,
+  loadCachedProfileCards,
+  removeCachedIncomingLike,
+  saveCachedBlocks,
+  saveCachedIncomingLikes,
+  saveCachedMatches,
+  saveCachedProfileCards,
+} from '../lib/cache';
+import CachedPhoto from '../ui/CachedPhoto';
 import LoadError from '../ui/LoadError';
 import { likeProfile } from '../lib/matches';
 import { colors } from '../lib/theme';
@@ -37,6 +49,28 @@ type ProfileCard = {
   profile_hidden: boolean;
 };
 
+function mapIncomingLike(
+  matchId: string,
+  userId: string,
+  card: Partial<ProfileCard> | undefined
+): IncomingLike {
+  const hidden = card?.profile_hidden === true;
+  return {
+    matchId,
+    userId,
+    displayName: hidden ? 'Скрытая анкета' : card?.display_name ?? null,
+    birthDate: hidden ? null : card?.birth_date ?? null,
+    city: hidden ? null : card?.city ?? null,
+    bio: hidden ? null : card?.bio ?? null,
+    sobrietyStatus: hidden
+      ? 'ne_ukazano'
+      : ((card?.sobriety_status as SobrietyStatus | null) ?? 'ne_ukazano'),
+    photoUrl: hidden ? null : card?.photo_url ?? null,
+    photosVisible: hidden ? false : card?.photos_visible ?? false,
+    profileHidden: hidden,
+  };
+}
+
 export default function IncomingLikes() {
   const navigation = useNavigation<RootNavigation>();
   const [items, setItems] = useState<IncomingLike[]>([]);
@@ -49,45 +83,81 @@ export default function IncomingLikes() {
     setLoading(true);
     setLoadError(null);
 
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser();
-
+    const user = await getAuthUser();
     if (!user) {
       setLoading(false);
-      setLoadError(authError?.message || 'Не удалось проверить сессию.');
+      setLoadError('Не удалось проверить сессию.');
       return;
     }
-    setMyId(user.id);
+    const userId = user.id;
+    setMyId(userId);
 
-    const { data: blocksData } = await supabase
+    // 1. Локальный кеш лайков + анкет лайкнувших.
+    const cachedLikes = await loadCachedIncomingLikes(userId);
+    const hadCache = cachedLikes.length > 0;
+    if (hadCache) {
+      const cachedCards = await loadCachedProfileCards(
+        userId,
+        cachedLikes.map((l) => l.userId)
+      );
+      setItems(
+        cachedLikes.map((l) =>
+          mapIncomingLike(
+            l.matchId,
+            l.userId,
+            cachedCards[l.userId] as unknown as Partial<ProfileCard> | undefined
+          )
+        )
+      );
+      setLoading(false);
+      setLoadError(null);
+    }
+
+    // 2. Сеть.
+    const { data: blocksData, error: blocksError } = await supabase
       .from('blocks')
-      .select('blocker_id, blocked_id')
-      .or(`blocker_id.eq.${user.id},blocked_id.eq.${user.id}`);
+      .select('id, blocker_id, blocked_id')
+      .or(`blocker_id.eq.${userId},blocked_id.eq.${userId}`);
+
+    let blocks = blocksData;
+    if (blocksError || !blocksData) {
+      blocks = (await loadCachedBlocks(userId, userId)) as unknown as typeof blocksData;
+    } else {
+      void saveCachedBlocks(
+        userId,
+        blocksData as { id: string; blocker_id: string; blocked_id: string }[]
+      );
+    }
 
     const blockedIds = new Set<string>();
-    (blocksData || []).forEach((b) => {
-      blockedIds.add(b.blocker_id === user.id ? b.blocked_id : b.blocker_id);
+    (blocks || []).forEach((b) => {
+      blockedIds.add(b.blocker_id === userId ? b.blocked_id : b.blocker_id);
     });
 
     const { data, error } = await supabase
       .from('matches')
-      .select('id, user_a')
-      .eq('user_b', user.id)
+      .select('id, user_a, created_at')
+      .eq('user_b', userId)
       .eq('status', 'pending')
       .order('created_at', { ascending: false });
 
     setLoading(false);
 
     if (error) {
-      setLoadError('Не удалось загрузить лайки: ' + error.message);
+      if (!hadCache) {
+        setLoadError('Не удалось загрузить лайки: ' + error.message);
+      }
       log.warn('Ошибка загрузки лайков:', error.message);
       return;
     }
 
-    const rows = ((data as { id: string; user_a: string }[]) || []).filter(
-      (m) => !blockedIds.has(m.user_a)
+    const rows = (
+      (data as { id: string; user_a: string; created_at?: string | null }[]) || []
+    ).filter((m) => !blockedIds.has(m.user_a));
+
+    void saveCachedIncomingLikes(
+      userId,
+      rows.map((m) => ({ matchId: m.id, userId: m.user_a, createdAt: m.created_at ?? null }))
     );
 
     // Анкеты лайкнувших читаем из profile_cards: сервер уже применил их
@@ -106,24 +176,17 @@ export default function IncomingLikes() {
         const card = row as ProfileCard;
         cards.set(card.id, card);
       });
+      if (cardRows && cardRows.length > 0) {
+        void saveCachedProfileCards(
+          userId,
+          cardRows as unknown as { id: string; [key: string]: unknown }[]
+        );
+      }
     }
 
-    const mapped: IncomingLike[] = rows.map((m) => {
-      const card = cards.get(m.user_a);
-      const hidden = card?.profile_hidden === true;
-      return {
-        matchId: m.id,
-        userId: m.user_a,
-        displayName: hidden ? 'Скрытая анкета' : card?.display_name ?? null,
-        birthDate: hidden ? null : card?.birth_date ?? null,
-        city: hidden ? null : card?.city ?? null,
-        bio: hidden ? null : card?.bio ?? null,
-        sobrietyStatus: hidden ? 'ne_ukazano' : card?.sobriety_status ?? 'ne_ukazano',
-        photoUrl: hidden ? null : card?.photo_url ?? null,
-        photosVisible: hidden ? false : card?.photos_visible ?? false,
-        profileHidden: hidden,
-      };
-    });
+    const mapped: IncomingLike[] = rows.map((m) =>
+      mapIncomingLike(m.id, m.user_a, cards.get(m.user_a))
+    );
 
     setItems(mapped);
   }, []);
@@ -140,6 +203,18 @@ export default function IncomingLikes() {
 
     const result = await likeProfile(myId, item.userId);
     setItems((prev) => prev.filter((i) => i.matchId !== item.matchId));
+    void removeCachedIncomingLike(myId, item.matchId);
+    if (result.matchId) {
+      void saveCachedMatches(myId, [
+        {
+          id: result.matchId,
+          user_a: myId,
+          user_b: item.userId,
+          status: result.matched ? 'matched' : 'pending',
+          matched_at: result.matched ? new Date().toISOString() : null,
+        },
+      ]);
+    }
     setBusyId(null);
 
     if (result.matched) {
@@ -164,6 +239,17 @@ export default function IncomingLikes() {
     setBusyId(item.userId);
     await supabase.from('matches').update({ status: 'rejected' }).eq('id', item.matchId);
     setItems((prev) => prev.filter((i) => i.matchId !== item.matchId));
+    if (myId) {
+      void removeCachedIncomingLike(myId, item.matchId);
+      void saveCachedMatches(myId, [
+        {
+          id: item.matchId,
+          user_a: item.userId,
+          user_b: myId,
+          status: 'rejected',
+        },
+      ]);
+    }
     setBusyId(null);
   }
 
@@ -197,7 +283,7 @@ export default function IncomingLikes() {
         return (
           <View key={item.matchId} style={styles.card}>
             {item.photoUrl ? (
-              <Image source={{ uri: item.photoUrl }} style={styles.photo} />
+              <CachedPhoto userId={myId} url={item.photoUrl} style={styles.photo} />
             ) : (
               <View style={[styles.photo, styles.photoPlaceholder]}>
                 <Text style={styles.photoPlaceholderText}>

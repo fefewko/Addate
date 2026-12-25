@@ -34,6 +34,20 @@ import {
   rememberSeenNonces,
 } from './messageApi';
 import { getPeerKeyStatus, rememberPeerKey } from './keyTrust';
+import {
+  clearCachedUnreadMatch,
+  hideCachedMessage,
+  loadCachedHiddenMessageIds,
+  loadCachedMessages,
+  loadCachedPeerKeys,
+  markCachedMessageDeleted,
+  markCachedMessagesRead,
+  rememberCachedHiddenMessages,
+  removeCachedMessage,
+  saveCachedMessages,
+  saveCachedPeerKeys,
+} from './cache';
+import type { CachedMessageRow } from './cacheTypes';
 
 export type ChatMessage = {
   id: string;
@@ -75,6 +89,11 @@ function undecrypted(content: string | null): string | null {
 }
 
 function compareMessages(a: ChatMessage, b: ChatMessage): number {
+  const byTime = a.created_at.localeCompare(b.created_at);
+  return byTime !== 0 ? byTime : a.id.localeCompare(b.id);
+}
+
+function compareCursor(a: Cursor, b: Cursor): number {
   const byTime = a.created_at.localeCompare(b.created_at);
   return byTime !== 0 ? byTime : a.id.localeCompare(b.id);
 }
@@ -316,11 +335,19 @@ export function useChatMessages({
           const peerPublicKey = await getPublicKey(targetId);
           if (peerPublicKey) {
             peerPublicKeyB64 = await publicKeyToBase64(peerPublicKey);
+            // Публичный ключ собеседника сохраняем локально: без сети он нужен
+            // для расшифровки кешированной истории и превью диалогов.
+            await saveCachedPeerKeys(userId, { [targetId]: peerPublicKeyB64 });
           }
         } catch (e) {
           // Сообщения всё равно показываем: без ключа они получат понятную
           // пометку «не удалось расшифровать», а не пропадут из списка.
           log.warn('E2EE: не удалось прочитать публичный ключ собеседника:', e);
+        }
+
+        if (!peerPublicKeyB64) {
+          const cachedKeys = await loadCachedPeerKeys(userId, [targetId]);
+          if (cachedKeys[targetId]) peerPublicKeyB64 = cachedKeys[targetId];
         }
 
         if (!privateKey || !peerPublicKeyB64) return null;
@@ -526,6 +553,59 @@ export function useChatMessages({
     setLoading(true);
 
     (async () => {
+      const ingest = (rows: RawChatMessage[]): ChatMessage[] => {
+        const display: ChatMessage[] = [];
+        const nonces: string[] = [];
+        for (const row of rows) {
+          if (rawRowsRef.current.has(row.id)) continue;
+          rawRowsRef.current.set(row.id, row);
+          const nonce = envelopeNonce(row.content);
+          if (nonce) nonces.push(nonce);
+          display.push(toDisplayMessage(row));
+          if (needsTextDecrypt(row)) {
+            pendingTextRef.current.add(row.id);
+          } else if (needsImageDecrypt(row)) {
+            pendingImageRef.current.add(row.id);
+          }
+        }
+        recordNonces(nonces);
+        return display;
+      };
+
+      // 1. Сначала локальная история: чат открывается сразу, без ожидания
+      //    сети. В кеше только ciphertext — расшифровка идёт теми же очередями.
+      const [cachedRows, cachedHiddenIds] = await Promise.all([
+        loadCachedMessages(myId, matchId),
+        loadCachedHiddenMessageIds(myId),
+      ]);
+      if (cancelled || generationRef.current !== gen) return;
+
+      const cachedHidden = new Set(cachedHiddenIds);
+      const cachedVisible = dedupeByNonce(
+        (cachedRows as RawChatMessage[]).filter((m) => !cachedHidden.has(m.id))
+      );
+      const hadCache = cachedVisible.length > 0;
+
+      if (hadCache) {
+        const cachedDisplay = ingest(cachedVisible);
+        oldestCursorRef.current = {
+          created_at: cachedVisible[0].created_at,
+          id: cachedVisible[0].id,
+        };
+        setMessages([...cachedDisplay].sort(compareMessages));
+        setHasMoreValue(cachedVisible.length >= CHAT_PAGE_SIZE);
+        setLoading(false);
+
+        const cachedImagePaths = cachedDisplay
+          .map((m) => m.image_path)
+          .filter((p): p is string => !!p);
+        void loadSignedUrls(cachedImagePaths, gen);
+
+        if (pendingTextRef.current.size > 0) void runTextQueue();
+        if (pendingImageRef.current.size > 0) void runImageQueue();
+      }
+
+      // 2. Синхронизация с Supabase поверх локальной истории.
       const { rows: pageRows, error } = await fetchMessagePage(matchId, null);
       if (cancelled || generationRef.current !== gen) return;
 
@@ -536,10 +616,18 @@ export function useChatMessages({
       }
 
       if (pageRows.length > 0) {
-        oldestCursorRef.current = {
+        const pageCursor = {
           created_at: pageRows[0].created_at,
           id: pageRows[0].id,
         };
+        // Курсор для догрузки старых страниц — самая ранняя из известных
+        // строк (кеш мог содержать более старые страницы, загруженные ранее).
+        if (
+          !oldestCursorRef.current ||
+          compareCursor(pageCursor, oldestCursorRef.current) < 0
+        ) {
+          oldestCursorRef.current = pageCursor;
+        }
       }
 
       const hidden = await fetchHiddenMessageIds(
@@ -548,23 +636,18 @@ export function useChatMessages({
       );
       if (cancelled || generationRef.current !== gen) return;
 
-      const visibleRaw = dedupeByNonce(pageRows.filter((m) => !hidden.has(m.id)));
-      const display: ChatMessage[] = [];
-      const nonces: string[] = [];
-
-      for (const row of visibleRaw) {
-        if (rawRowsRef.current.has(row.id)) continue;
-        rawRowsRef.current.set(row.id, row);
-        const nonce = envelopeNonce(row.content);
-        if (nonce) nonces.push(nonce);
-        display.push(toDisplayMessage(row));
-        if (needsTextDecrypt(row)) {
-          pendingTextRef.current.add(row.id);
-        } else if (needsImageDecrypt(row)) {
-          pendingImageRef.current.add(row.id);
-        }
+      if (hidden.size > 0) {
+        void rememberCachedHiddenMessages(myId, Array.from(hidden));
+        for (const id of hidden) cachedHidden.add(id);
       }
-      recordNonces(nonces);
+
+      const visibleRaw = dedupeByNonce(
+        pageRows.filter((m) => !hidden.has(m.id) && !cachedHidden.has(m.id))
+      );
+      const display = ingest(visibleRaw);
+      if (visibleRaw.length > 0) {
+        void saveCachedMessages(myId, visibleRaw as unknown as CachedMessageRow[]);
+      }
 
       setMessages((prev) => {
         const prevIds = new Set(prev.map((m) => m.id));
@@ -586,9 +669,12 @@ export function useChatMessages({
 
       // Отмечаем чужие непрочитанные сообщения прочитанными. Запрос не ждём:
       // интерфейс не должен зависеть от этой необязательной операции.
+      const readAt = new Date().toISOString();
+      void markCachedMessagesRead(myId, matchId, myId, readAt);
+      void clearCachedUnreadMatch(myId, matchId);
       void supabase
         .from('messages')
-        .update({ read_at: new Date().toISOString() })
+        .update({ read_at: readAt })
         .eq('match_id', matchId)
         .neq('sender_id', myId)
         .is('read_at', null)
@@ -656,7 +742,12 @@ export function useChatMessages({
       );
       if (generationRef.current !== gen) return;
 
+      if (hidden.size > 0) void rememberCachedHiddenMessages(userId, Array.from(hidden));
+
       const visibleRaw = dedupeByNonce(pageRows.filter((m) => !hidden.has(m.id)));
+      if (visibleRaw.length > 0) {
+        void saveCachedMessages(userId, visibleRaw as unknown as CachedMessageRow[]);
+      }
       const display: ChatMessage[] = [];
       const nonces: string[] = [];
 
@@ -792,6 +883,7 @@ export function useChatMessages({
             }
 
             rawRowsRef.current.set(newMessage.id, newMessage);
+            void saveCachedMessages(myId, [newMessage as unknown as CachedMessageRow]);
             const display = toDisplayMessage(newMessage);
             setMessages((prev) => {
               if (prev.some((m) => m.id === newMessage.id)) return prev;
@@ -831,6 +923,9 @@ export function useChatMessages({
           if (updated.deleted_at) {
             pendingTextRef.current.delete(updated.id);
             pendingImageRef.current.delete(updated.id);
+            void markCachedMessageDeleted(myId, updated.id, updated.deleted_at);
+          } else if (updated.id && updated.match_id && updated.created_at) {
+            void saveCachedMessages(myId, [updated as unknown as CachedMessageRow]);
           }
           setMessages((prev) =>
             prev.map((m) => {
@@ -859,6 +954,7 @@ export function useChatMessages({
           rawRowsRef.current.delete(removed.id);
           pendingTextRef.current.delete(removed.id);
           pendingImageRef.current.delete(removed.id);
+          void removeCachedMessage(myId, removed.id);
           setMessages((prev) => prev.filter((m) => m.id !== removed.id));
         }
       )
@@ -890,6 +986,8 @@ export function useChatMessages({
     rawRowsRef.current.delete(id);
     pendingTextRef.current.delete(id);
     pendingImageRef.current.delete(id);
+    const userId = contextRef.current.myId;
+    if (userId) void hideCachedMessage(userId, id);
     setMessages((prev) => prev.filter((m) => m.id !== id));
   }, []);
 
@@ -897,6 +995,8 @@ export function useChatMessages({
     const when = deletedAt ?? new Date().toISOString();
     pendingTextRef.current.delete(id);
     pendingImageRef.current.delete(id);
+    const userId = contextRef.current.myId;
+    if (userId) void markCachedMessageDeleted(userId, id, when);
     const raw = rawRowsRef.current.get(id);
     if (raw) {
       rawRowsRef.current.set(id, {

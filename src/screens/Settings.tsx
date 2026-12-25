@@ -16,6 +16,8 @@ import {
   unregisterPushToken,
 } from '../lib/pushNotifications';
 import { colors } from '../lib/theme';
+import { getAuthUser } from '../lib/authUser';
+import { clearCachedUserData } from '../lib/cache';
 
 export default function Settings() {
   const navigation = useNavigation<RootNavigation>();
@@ -77,8 +79,14 @@ export default function Settings() {
   }
 
   async function handleSignOut() {
+    const user = await getAuthUser();
     await unregisterPushToken();
     await supabase.auth.signOut();
+    // Локальный кеш (зашифрованная база, ключ SQLCipher, скачанные фото)
+    // принадлежит только этому пользователю и после выхода удаляется.
+    if (user) {
+      await clearCachedUserData(user.id);
+    }
     navigation.reset({ index: 0, routes: [{ name: 'SignIn' }] });
   }
 
@@ -93,6 +101,7 @@ export default function Settings() {
         { text: 'Удалить', style: 'destructive', onPress: async () => {
           const { error } = await supabase.functions.invoke('delete-account', { method: 'POST' });
           if (error) { appAlert.alert('Ошибка', 'Не удалось удалить аккаунт: ' + error.message); return; }
+          await clearCachedUserData(user.id);
           navigation.reset({ index: 0, routes: [{ name: 'SignIn' }] });
         } },
       ]

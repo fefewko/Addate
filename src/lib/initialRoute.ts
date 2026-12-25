@@ -1,5 +1,6 @@
 // src/lib/initialRoute.ts
 import { supabase } from './supabase';
+import { loadCachedMyProfile, saveCachedMyProfile } from './cache';
 
 export type InitialRoute =
   | 'SignIn'
@@ -29,11 +30,23 @@ export async function resolveInitialRoute(): Promise<InitialRoute> {
     .rpc('my_profile')
     .maybeSingle();
 
-  if (profileError) {
-    throw new Error('Не удалось загрузить анкету: ' + profileError.message);
-  }
+  let profile = data as {
+    display_name: string | null;
+    moderation_status: string | null;
+  } | null;
 
-  const profile = data as { display_name: string | null; moderation_status: string | null } | null;
+  if (profileError) {
+    // Офлайн-старт: если своя анкета уже сохранена в кеше, пускаем в
+    // приложение по ней, а не показываем экран ошибки.
+    const cached = await loadCachedMyProfile(session.user.id);
+    if (cached) {
+      profile = cached as { display_name: string | null; moderation_status: string | null };
+    } else {
+      throw new Error('Не удалось загрузить анкету: ' + profileError.message);
+    }
+  } else if (profile) {
+    void saveCachedMyProfile(session.user.id, profile as unknown as Record<string, unknown>);
+  }
 
   if (!profile || !profile.display_name) {
     return 'ProfileSetup';
