@@ -8,23 +8,18 @@ import { useNavigation } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as ImagePicker from 'expo-image-picker';
-import { decryptChatImage, getSignedChatImageUrls, uploadEncryptedChatImage, writeDecryptedImage } from '../lib/chatImages';
+import { uploadEncryptedChatImage, writeDecryptedImage } from '../lib/chatImages';
 import { likeProfile } from '../lib/matches';
 import { supabase } from '../lib/supabase';
 import { getMyCoordinates } from '../lib/location';
-import { decryptText, encryptText, getLocalPrivateKey, getPublicKey, prepareSendSession, publicKeyToBase64 } from '../lib/e2ee';
+import { encryptText, prepareSendSession } from '../lib/e2ee';
 import { offerKeyReset } from '../lib/e2eeReset';
 import {
-  dedupeByNonce,
   deleteMessageForEveryone,
   deleteMessageForMe,
-  envelopeNonce,
-  fetchHiddenMessageIds,
-  loadSeenNonces,
-  rememberSeenNonces,
   sendEncryptedMessage,
 } from '../lib/messageApi';
-import { getPeerKeyStatus, rememberPeerKey } from '../lib/keyTrust';
+import { useChatMessages, type ChatMessage } from '../lib/useChatMessages';
 import LoadError from '../ui/LoadError';
 import { SOBRIETY_LABEL, SOBRIETY_OPTIONS, SUBSTANCE_OPTIONS, SobrietyStatus, calcAge, formatDistance } from '../lib/profileDisplay';
 import { colors } from '../lib/theme';
@@ -217,22 +212,7 @@ const sliderStyles = StyleSheet.create({
   },
 });
 
-type Message = {
-  id: string;
-  match_id: string;
-  sender_id: string;
-  content: string | null;
-  image_path: string | null;
-  created_at: string;
-  client_message_id?: string | null;
-  deleted_at?: string | null;
-};
-
-const UNDECRYPTABLE = 'Сообщение не удалось расшифровать';
-
-function undecrypted(content: string | null): string | null {
-  return envelopeNonce(content) ? UNDECRYPTABLE : content;
-}
+type Message = ChatMessage;
 
 // Компактный чат прямо во всплывающем окне — чтобы можно было ответить
 // человеку, не покидая вкладку "Все" и не переходя в "Сообщения".
@@ -251,261 +231,61 @@ function QuickChatModal({
 }) {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<RootNavigation>();
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
-  const [decryptedImages, setDecryptedImages] = useState<Record<string, string>>({});
+
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [uploadingImage, setUploadingImage] = useState(false);
-  const [loading, setLoading] = useState(true);
   const [recipientId, setRecipientId] = useState<string | null>(null);
-  const [keyWarning, setKeyWarning] = useState<{ fingerprint: string } | null>(null);
-  const [peerKeyB64, setPeerKeyB64] = useState<string | null>(null);
   const listRef = useRef<FlatList>(null);
   const sendingRef = useRef(false);
-  const seenNoncesRef = useRef<Set<string>>(new Set());
+  const stickToBottomRef = useRef(true);
 
+  const {
+    messages,
+    loading,
+    loadingOlder,
+    hasMore,
+    loadOlder,
+    imageUrls,
+    decryptedImages,
+    refreshImage,
+    rememberDecryptedImage,
+    removeMessageLocally,
+    markMessageDeletedLocally,
+    keyWarning,
+    acceptPeerKey,
+    invalidateKeys,
+  } = useChatMessages({ active: visible && !!matchId, matchId, myId, peerId: recipientId });
+
+  // Получатель нужен для ключа расшифровки и отправки. История при этом
+  // грузится хуком сразу по matchId и не запрашивается заново, когда id придёт.
   useEffect(() => {
-    if (!visible || !matchId || !myId) return;
-
-    let active = true;
-
-    async function load() {
-      if (!myId || !matchId) return;
-      setLoading(true);
-      const { data } = await supabase
-        .from('messages')
-        .select('*')
-        .eq('match_id', matchId)
-        .order('created_at', { ascending: true });
-
-      const rid = await resolveRecipientId();
-      if (active) setRecipientId(rid);
-
-      // Скрытые у себя не показываем; удалённые у обоих остаются как
-      // «Сообщение удалено». Дубли по nonce — replay, отбрасываем.
-      const rows = data || [];
-      const hidden = await fetchHiddenMessageIds(myId, rows.map((m) => m.id));
-      const visible = dedupeByNonce(rows.filter((m) => !hidden.has(m.id)));
-
-      const privateKey = myId ? await getLocalPrivateKey(myId) : null;
-
-      // В переписке сообщения приходят от двух участников, поэтому ключ нужен
-      // для каждого автора. Ошибку чтения одного ключа не превращаем в отказ
-      // загрузки всего диалога.
-      const peerKeys = new Map<string, string>();
-      await Promise.all(
-        Array.from(new Set(visible.map((m) => m.sender_id).filter((id): id is string => !!id))).map(
-          async (senderId) => {
-            try {
-              const key = await getPublicKey(senderId);
-              if (key) {
-                peerKeys.set(senderId, await publicKeyToBase64(key));
-              }
-            } catch (e) {
-              log.warn('E2EE: не удалось прочитать публичный ключ участника:', e);
-            }
-          }
-        )
-      );
-
-      // Доверие к ключу получателя: при смене показываем предупреждение.
-      // В пустой переписке ключа получателя нет в peerKeys (там только авторы
-      // сообщений), поэтому запрашиваем его отдельно.
-      let ridKey = rid ? peerKeys.get(rid) ?? null : null;
-      if (!ridKey && rid) {
-        try {
-          const key = await getPublicKey(rid);
-          if (key) ridKey = await publicKeyToBase64(key);
-        } catch (e) {
-          log.warn('E2EE: не удалось прочитать публичный ключ получателя:', e);
-        }
-      }
-      if (rid && ridKey) {
-        if (active) setPeerKeyB64(ridKey);
-        const check = await getPeerKeyStatus(myId, rid, ridKey);
-        if (check.status === 'new') {
-          await rememberPeerKey(myId, rid, ridKey);
-          if (active) setKeyWarning(null);
-        } else if (check.status === 'changed') {
-          if (active) setKeyWarning({ fingerprint: check.fingerprint });
-        } else if (active) {
-          setKeyWarning(null);
-        }
-      }
-
-      if (rid) {
-        const nonces = visible
-          .map((m) => envelopeNonce(m.content))
-          .filter((n): n is string => !!n);
-        const known = await loadSeenNonces(myId, rid);
-        for (const n of nonces) known.add(n);
-        seenNoncesRef.current = known;
-        await rememberSeenNonces(myId, rid, nonces);
-      }
-
-      const loaded = await Promise.all(
-        visible.map(async (m) => {
-          if (m.deleted_at) {
-            return { ...m, content: null, image_path: null } as Message;
-          }
-
-          const peerPublicKeyB64 = m.sender_id ? peerKeys.get(m.sender_id) ?? null : null;
-
-          if (m.image_path) {
-            const path = m.image_path;
-            if (!privateKey || !peerPublicKeyB64 || !path) return m;
-            try {
-              const result = await decryptChatImage(privateKey, peerPublicKeyB64, m.content);
-              if (!result) return m;
-              const uri = await writeDecryptedImage(result.bytes, result.format.mimeType, path);
-              setDecryptedImages((prev) => ({ ...prev, [path]: uri }));
-            } catch (e) {
-              log.warn('E2EE: не удалось расшифровать изображение:', e);
-            }
-            return m;
-          }
-
-          if (!m.content) return m;
-          if (!privateKey || !peerPublicKeyB64) {
-            return { ...m, content: undecrypted(m.content) };
-          }
-          try {
-            const text = await decryptText(privateKey, peerPublicKeyB64, m.content);
-            return { ...m, content: text };
-          } catch (e) {
-            log.warn('E2EE: не удалось расшифровать сообщение:', e);
-            return { ...m, content: undecrypted(m.content) };
-          }
-        })
-      );
-      if (active) {
-        setMessages(loaded);
-        setLoading(false);
-      }
-
-      const paths = loaded.map((m) => m.image_path).filter((p): p is string => !!p);
-      if (paths.length > 0) {
-        const urls = await getSignedChatImageUrls(paths);
-        if (active) setImageUrls((prev) => ({ ...prev, ...urls }));
-      }
-
-      await supabase
-        .from('messages')
-        .update({ read_at: new Date().toISOString() })
-        .eq('match_id', matchId)
-        .neq('sender_id', myId)
-        .is('read_at', null);
+    if (!visible || !matchId || !myId) {
+      setRecipientId(null);
+      return;
     }
-    load();
 
-    const channel = supabase
-      .channel(`quickchat-${matchId}`)
-      .on(
-        'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'messages', filter: `match_id=eq.${matchId}` },
-        async (payload) => {
-          const newMessage = payload.new as Message;
-          let message = newMessage;
-
-          const nonce = envelopeNonce(newMessage.content);
-          if (nonce && seenNoncesRef.current.has(nonce)) {
-            log.warn('E2EE: повторное сообщение (replay) отброшено:', newMessage.id);
-            return;
-          }
-          if (nonce) {
-            seenNoncesRef.current.add(nonce);
-            if (myId && recipientId) {
-              void rememberSeenNonces(myId, recipientId, [nonce]);
-            }
-          }
-
-          let privateKey: Uint8Array | null = null;
-          let peerPublicKeyB64: string | null = null;
-          try {
-            privateKey = myId ? await getLocalPrivateKey(myId) : null;
-            if (newMessage.sender_id) {
-              const peerPublicKey = await getPublicKey(newMessage.sender_id);
-              if (peerPublicKey) {
-                peerPublicKeyB64 = await publicKeyToBase64(peerPublicKey);
-              }
-            }
-          } catch (e) {
-            log.warn('E2EE: не удалось прочитать ключи для realtime-сообщения:', e);
-          }
-
-          if (message.image_path) {
-            if (privateKey && peerPublicKeyB64) {
-              try {
-                const result = await decryptChatImage(privateKey, peerPublicKeyB64, newMessage.content);
-                if (result && message.image_path) {
-                  const uri = await writeDecryptedImage(result.bytes, result.format.mimeType, message.image_path);
-                  setDecryptedImages((prev) => ({ ...prev, [message.image_path as string]: uri }));
-                }
-              } catch (e) {
-                log.warn('E2EE: не удалось расшифровать realtime-изображение:', e);
-              }
-            }
-            setMessages((prev) => [...prev, message]);
-            return;
-          }
-          if (newMessage.content && privateKey && peerPublicKeyB64) {
-            try {
-              const text = await decryptText(privateKey, peerPublicKeyB64, newMessage.content);
-              message = { ...newMessage, content: text };
-            } catch (e) {
-              log.warn('E2EE: не удалось расшифровать realtime-сообщение:', e);
-              message = { ...newMessage, content: undecrypted(newMessage.content) };
-            }
-          } else if (newMessage.content) {
-            message = { ...newMessage, content: undecrypted(newMessage.content) };
-          }
-          setMessages((prev) => [...prev, message]);
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: 'UPDATE', schema: 'public', table: 'messages', filter: `match_id=eq.${matchId}` },
-        (payload) => {
-          const updated = payload.new as Message;
-          setMessages((prev) =>
-            prev.map((m) => {
-              if (m.id !== updated.id) return m;
-              if (updated.deleted_at) {
-                return { ...m, deleted_at: updated.deleted_at, content: null, image_path: null };
-              }
-              return m;
-            })
-          );
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: 'DELETE', schema: 'public', table: 'messages', filter: `match_id=eq.${matchId}` },
-        (payload) => {
-          const removed = payload.old as { id?: string };
-          if (!removed?.id) return;
-          setMessages((prev) => prev.filter((m) => m.id !== removed.id));
-        }
-      )
-      .subscribe();
+    let cancelled = false;
+    setRecipientId(null);
+    (async () => {
+      const { data: matchData } = await supabase
+        .from('matches')
+        .select('user_a, user_b')
+        .eq('id', matchId)
+        .maybeSingle();
+      if (cancelled || !matchData) return;
+      setRecipientId(matchData.user_a === myId ? matchData.user_b : matchData.user_a);
+    })();
 
     return () => {
-      active = false;
-      supabase.removeChannel(channel);
+      cancelled = true;
     };
   }, [visible, matchId, myId]);
 
-  // Подписанные ссылки живут час, поэтому по onError запрашиваем ссылку
-  // заново — только для этого одного изображения. Иначе в чате, открытом
-  // дольше часа, старые фотографии превращаются в битые картинки.
-  const refreshImage = useCallback(async (path: string) => {
-    const urls = await getSignedChatImageUrls([path]);
-    if (urls[path]) {
-      setImageUrls((prev) => ({ ...prev, [path]: urls[path] }));
-    }
-  }, []);
+  useEffect(() => {
+    if (visible && matchId) stickToBottomRef.current = true;
+  }, [visible, matchId]);
 
   async function resolveRecipientId(): Promise<string | null> {
     if (!myId || !matchId) return null;
@@ -518,16 +298,10 @@ function QuickChatModal({
     return matchData.user_a === myId ? matchData.user_b : matchData.user_a;
   }
 
-  async function acceptPeerKey() {
-    if (!myId || !recipientId || !peerKeyB64) return;
-    await rememberPeerKey(myId, recipientId, peerKeyB64);
-    setKeyWarning(null);
-  }
-
   async function removeMessageForMe(item: Message) {
     try {
       await deleteMessageForMe(item.id);
-      setMessages((prev) => prev.filter((m) => m.id !== item.id));
+      removeMessageLocally(item.id);
     } catch (e: any) {
       appAlert.alert('Ошибка', 'Не удалось удалить сообщение: ' + (e?.message ?? ''));
     }
@@ -545,13 +319,7 @@ function QuickChatModal({
           onPress: async () => {
             try {
               await deleteMessageForEveryone(item.id, item.image_path);
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === item.id
-                    ? { ...m, content: null, image_path: null, deleted_at: new Date().toISOString() }
-                    : m
-                )
-              );
+              markMessageDeletedLocally(item.id);
             } catch (e: any) {
               appAlert.alert('Ошибка', 'Не удалось удалить сообщение: ' + (e?.message ?? ''));
             }
@@ -612,7 +380,10 @@ function QuickChatModal({
         setText(content);
         log.warn('E2EE: не удалось подготовить сессию шифрования:', session.cause ?? session.message);
         if (session.needsKeyReset) {
-          offerKeyReset(myId, session.message, () => handleSend());
+          offerKeyReset(myId, session.message, () => {
+            invalidateKeys();
+            return handleSend();
+          });
         } else {
           appAlert.alert(session.title, session.message);
         }
@@ -627,6 +398,8 @@ function QuickChatModal({
       if (!result.ok) {
         appAlert.alert('Ошибка', 'Не удалось отправить сообщение.');
         setText(content);
+      } else {
+        stickToBottomRef.current = true;
       }
     } finally {
       sendingRef.current = false;
@@ -666,7 +439,10 @@ function QuickChatModal({
         log.warn('E2EE: не удалось подготовить сессию шифрования:', session.cause ?? session.message);
         if (session.needsKeyReset) {
           setUploadingImage(false);
-          offerKeyReset(myId, session.message, () => sendImage(uri));
+          offerKeyReset(myId, session.message, () => {
+            invalidateKeys();
+            return sendImage(uri);
+          });
           return;
         }
         throw new Error(session.message);
@@ -684,12 +460,18 @@ function QuickChatModal({
         imagePath: path,
       });
       if (!result.ok) throw new Error(result.error);
+      stickToBottomRef.current = true;
       const displayUri = await writeDecryptedImage(bytes, format.mimeType, path);
-      setDecryptedImages((prev) => ({ ...prev, [path]: displayUri }));
+      rememberDecryptedImage(path, displayUri);
     } catch (e: any) {
       appAlert.alert('Ошибка', 'Не удалось отправить фото: ' + e.message);
     }
     setUploadingImage(false);
+  }
+
+  async function handleLoadOlder() {
+    stickToBottomRef.current = false;
+    await loadOlder();
   }
 
   return (
@@ -741,7 +523,35 @@ function QuickChatModal({
             data={messages}
             keyExtractor={(item) => item.id}
             contentContainerStyle={styles.quickChatList}
-            onContentSizeChange={() => listRef.current?.scrollToEnd({ animated: true })}
+            maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+            scrollEventThrottle={100}
+            onScroll={(event) => {
+              const { layoutMeasurement, contentOffset, contentSize } = event.nativeEvent;
+              const distance = contentSize.height - (contentOffset.y + layoutMeasurement.height);
+              stickToBottomRef.current = distance < 120;
+            }}
+            onContentSizeChange={() => {
+              if (stickToBottomRef.current) {
+                listRef.current?.scrollToEnd({ animated: false });
+              }
+            }}
+            ListHeaderComponent={
+              hasMore ? (
+                <TouchableOpacity
+                  onPress={handleLoadOlder}
+                  disabled={loadingOlder}
+                  accessibilityRole="button"
+                  accessibilityLabel="Загрузить более ранние сообщения"
+                  style={styles.quickChatLoadOlder}
+                >
+                  {loadingOlder ? (
+                    <ActivityIndicator size="small" color={colors.accent} />
+                  ) : (
+                    <Text style={styles.quickChatLoadOlderText}>Загрузить ещё</Text>
+                  )}
+                </TouchableOpacity>
+              ) : null
+            }
             renderItem={({ item }) => {
               const isMine = item.sender_id === myId;
               const deleted = !!item.deleted_at;
@@ -751,7 +561,8 @@ function QuickChatModal({
               // по одной-две буквы.
               if (item.image_path && !deleted) {
                 const path = item.image_path;
-                const url = decryptedImages[path] ?? imageUrls[path] ?? null;
+                const url =
+                  decryptedImages[path] ?? (item.decrypting ? null : imageUrls[path]) ?? null;
                 return (
                   <TouchableOpacity
                     activeOpacity={0.85}
@@ -796,9 +607,11 @@ function QuickChatModal({
                   >
                     {deleted
                       ? 'Сообщение удалено'
-                      : typeof item.content === 'string'
-                        ? item.content
-                        : ''}
+                      : item.decrypting
+                        ? 'Расшифровка…'
+                        : typeof item.content === 'string'
+                          ? item.content
+                          : ''}
                   </Text>
                 </TouchableOpacity>
               );
@@ -1408,6 +1221,13 @@ const styles = StyleSheet.create({
   quickChatHeaderActions: { flexDirection: 'row', alignItems: 'center' },
   quickChatTitle: { fontSize: 18, fontWeight: '700', color: colors.textPrimary },
   quickChatList: { padding: 14, flexGrow: 1 },
+  quickChatLoadOlder: {
+    alignSelf: 'center',
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    marginBottom: 8,
+  },
+  quickChatLoadOlderText: { color: colors.accent, fontSize: 13, fontWeight: '600' },
   bubble: { maxWidth: '78%', borderRadius: 14, paddingVertical: 10, paddingHorizontal: 14, marginBottom: 8 },
   bubbleMine: { backgroundColor: colors.accent, alignSelf: 'flex-end' },
   bubbleTheirs: { backgroundColor: colors.border, alignSelf: 'flex-start' },
